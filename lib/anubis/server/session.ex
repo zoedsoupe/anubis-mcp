@@ -32,6 +32,8 @@ defmodule Anubis.Server.Session do
   require Message
   require Server
 
+  @task_methods ~w(tasks/get tasks/result tasks/cancel tasks/list)
+
   @default_session_idle_timeout to_timeout(minute: 30)
 
   @type t :: %{
@@ -121,6 +123,7 @@ defmodule Anubis.Server.Session do
   def child_spec(opts) do
     %{
       id: __MODULE__,
+      # Lifecycle
       start: {__MODULE__, :start_link, [opts]},
       restart: :temporary,
       type: :worker
@@ -147,8 +150,6 @@ defmodule Anubis.Server.Session do
   catch
     :exit, reason -> {:error, {:session_unavailable, reason}}
   end
-
-  # Lifecycle
 
   @impl GenServer
   def init(opts) do
@@ -186,6 +187,7 @@ defmodule Anubis.Server.Session do
       task_store: Tasks.build_store(opts[:task_store]),
       session_store: Map.get_lazy(opts, :session_store, fn -> Anubis.resolve_session_store([]) end),
       tasks: %{},
+      # Request/Response handling
       task_refs: %{},
       in_flight: nil,
       request_queue: :queue.new(),
@@ -218,8 +220,6 @@ defmodule Anubis.Server.Session do
     {:ok, state, :hibernate}
   end
 
-  # Request/Response handling
-
   @impl GenServer
   def handle_call({:mcp_request, decoded, transport_context}, from, state) when is_map(decoded) do
     state = merge_transport_assigns(state, transport_context)
@@ -244,6 +244,7 @@ defmodule Anubis.Server.Session do
   end
 
   def handle_call({:auto_initialize, transport_context}, _from, %{server_module: module} = state) do
+    # Notification dispatch
     with [latest_version | _] <- state.supported_versions,
          {:ok, protocol_version, protocol_module} <-
            Anubis.Protocol.Registry.negotiate(latest_version, state.supported_versions) do
@@ -296,6 +297,7 @@ defmodule Anubis.Server.Session do
           {:reply, reply, %{state | frame: frame}}
 
         {:reply, reply, frame, cont} ->
+          # Server-initiated request responses (sampling/roots)
           {:reply, reply, %{state | frame: frame}, cont}
 
         {:noreply, frame} ->
@@ -315,8 +317,6 @@ defmodule Anubis.Server.Session do
     end
   end
 
-  # Notification dispatch
-
   @impl GenServer
   def handle_cast({:mcp_notification, decoded, _ctx} = msg, %{in_flight: f} = state)
       when not is_nil(f) and is_map(decoded) do
@@ -330,8 +330,6 @@ defmodule Anubis.Server.Session do
   def handle_cast({:mcp_notification, decoded, _ctx} = msg, state) when is_map(decoded) do
     process_mcp_notification(msg, put_request_meta(state, decoded))
   end
-
-  # Server-initiated request responses (sampling/roots)
 
   def handle_cast({:mcp_response, decoded, _ctx} = msg, %{in_flight: f} = state) when not is_nil(f) and is_map(decoded) do
     {:noreply, Scheduler.defer(state, {:cast, msg})}
@@ -465,6 +463,8 @@ defmodule Anubis.Server.Session do
     if Anubis.exported?(module, :handle_cast, 2) do
       frame = prepare_frame(state)
 
+      # Handle info messages
+
       case module.handle_cast(request, frame) do
         {:noreply, frame} -> {:noreply, %{state | frame: frame}}
         {:noreply, frame, cont} -> {:noreply, %{state | frame: frame}, cont}
@@ -512,8 +512,6 @@ defmodule Anubis.Server.Session do
   defp apply_deferred({:cast, {:mcp_response, decoded, _ctx}}, state), do: process_mcp_response(decoded, state)
   defp apply_deferred({:cast, msg}, state), do: process_user_cast(msg, state)
   defp apply_deferred({:info, msg}, state), do: process_user_info(msg, state)
-
-  # Handle info messages
 
   @impl GenServer
   def handle_info({:send_notification, "notifications/message" = method, %{"level" => level} = params}, state) do
@@ -621,6 +619,7 @@ defmodule Anubis.Server.Session do
     Tasks.handle_expired(task_id, state)
   end
 
+  # Request handling
   def handle_info({:send_task_status, task_id}, state) do
     _ = Tasks.emit_status_notification(state, task_id)
     {:noreply, state}
@@ -674,6 +673,8 @@ defmodule Anubis.Server.Session do
     Tasks.terminate_all(state, error)
   end
 
+  # Initialize handling
+
   @impl GenServer
   def format_status(status) do
     Map.new(status, fn
@@ -693,8 +694,6 @@ defmodule Anubis.Server.Session do
         other
     end)
   end
-
-  # Request handling
 
   defguardp is_server_initialized(decoded, state)
             when Message.is_initialize_lifecycle(decoded) or
@@ -753,7 +752,7 @@ defmodule Anubis.Server.Session do
     {:reply, {:error, error}, state}
   end
 
-  # Initialize handling
+  # Notification handling
 
   defp complete_initialize(request, params, {protocol_version, protocol_module}, state) do
     %{"clientInfo" => client_info, "capabilities" => client_capabilities} = params
@@ -800,6 +799,8 @@ defmodule Anubis.Server.Session do
        when Message.is_initialize(request) do
     %{"protocolVersion" => requested_version} = params
 
+    # Notification dispatch to user module
+
     case Anubis.Protocol.Registry.negotiate(requested_version, state.supported_versions) do
       {:ok, protocol_version, protocol_module} ->
         complete_initialize(request, params, {protocol_version, protocol_module}, state)
@@ -819,7 +820,9 @@ defmodule Anubis.Server.Session do
     {:reply, {:ok, encode_reply(Message.build_response(%{}, request_id))}, state}
   end
 
-  defp handle_request(%{"method" => "tasks/" <> _} = request, ctx, from, state) do
+  # Only the modeled task methods: any other `tasks/*` method is an extension
+  # method the server declared, dispatched like any other request.
+  defp handle_request(%{"method" => method} = request, ctx, from, state) when method in @task_methods do
     Tasks.dispatch_request(request, ctx, from, state, &prepare_frame/1)
   end
 
@@ -834,8 +837,6 @@ defmodule Anubis.Server.Session do
   defp handle_request(%{"id" => _, "method" => _} = request, transport_context, from, state) do
     Scheduler.enqueue_or_dispatch(request, transport_context, from, state, scheduler_callbacks())
   end
-
-  # Notification handling
 
   defp handle_notification(
          %{"method" => "notifications/initialized"},
@@ -882,8 +883,6 @@ defmodule Anubis.Server.Session do
     server_notification(notification, %{state | frame: frame})
   end
 
-  # Notification dispatch to user module
-
   defp server_notification(%{"method" => method} = notification, %{server_module: module} = state) do
     if Anubis.exported?(module, :handle_notification, 2) do
       case module.handle_notification(notification, state.frame) do
@@ -911,6 +910,7 @@ defmodule Anubis.Server.Session do
   defp prepare_frame(state, transport_context \\ nil) do
     transport_context = transport_context || state.request_context
 
+    # Reply encoding
     context = %Context{
       session_id: state.session_id,
       client_info: state.client_info,
@@ -972,6 +972,8 @@ defmodule Anubis.Server.Session do
 
   defp put_recovery_assigns(state, _transport_context), do: state
 
+  # Session persistence
+
   defp normalize_headers(req_headers) when is_list(req_headers) do
     Map.new(req_headers, fn {k, v} -> {String.downcase(k), v} end)
   end
@@ -998,8 +1000,6 @@ defmodule Anubis.Server.Session do
     if timer, do: Process.cancel_timer(timer)
     %{state | expiry_timer: nil}
   end
-
-  # Reply encoding
 
   defp encode_reply(message) when is_map(message) do
     JSON.encode!(message)
@@ -1069,8 +1069,6 @@ defmodule Anubis.Server.Session do
     ArgumentError -> nil
   end
 
-  # Session persistence
-
   defp maybe_call_init(module, client_info, frame) do
     if Anubis.exported?(module, :init, 2) do
       module.init(client_info, frame)
@@ -1088,6 +1086,7 @@ defmodule Anubis.Server.Session do
       :default
     end
   rescue
+    # Format helpers
     e -> {:error, e}
   end
 
@@ -1199,8 +1198,6 @@ defmodule Anubis.Server.Session do
       end
     end
   end
-
-  # Format helpers
 
   defp format_state(state) do
     pending = format_pending_requests(state.server_requests)

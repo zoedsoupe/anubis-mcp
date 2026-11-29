@@ -32,7 +32,7 @@ defmodule Anubis.Server.ExtensionMethodsTest do
       version: "1.0.0",
       capabilities: [:tools, extensions: %{"io.modelcontextprotocol/skills" => %{}}],
       protocol_versions: ["2026-07-28", "2025-11-25"],
-      extension_methods: ["skills/list", "skills/get", "skills/unhandled"]
+      extension_methods: ["skills/list", "skills/get", "skills/unhandled", "tasks/inspect", "tools/inspect"]
 
     @impl true
     def handle_request(%{"method" => "skills/list"} = request, frame) do
@@ -48,6 +48,10 @@ defmodule Anubis.Server.ExtensionMethodsTest do
            "protocolVersion" => frame.context.protocol_version
          }
        }, frame}
+    end
+
+    def handle_request(%{"method" => method}, frame) when method in ["tasks/inspect", "tools/inspect"] do
+      {:reply, %{"inspected" => method}, frame}
     end
 
     def handle_request(%{"method" => "skills/get", "params" => %{"name" => name}}, frame) do
@@ -109,8 +113,9 @@ defmodule Anubis.Server.ExtensionMethodsTest do
 
   describe "declaring extension methods" do
     test "the use option defines extension_methods/0" do
-      assert SkillsServer.extension_methods() == ["skills/list", "skills/get", "skills/unhandled"]
-      assert Handlers.extension_methods(SkillsServer) == ["skills/list", "skills/get", "skills/unhandled"]
+      methods = ["skills/list", "skills/get", "skills/unhandled", "tasks/inspect", "tools/inspect"]
+      assert SkillsServer.extension_methods() == methods
+      assert Handlers.extension_methods(SkillsServer) == methods
     end
 
     test "a server that declares none has none" do
@@ -218,6 +223,15 @@ defmodule Anubis.Server.ExtensionMethodsTest do
       assert result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "skills-server"
     end
 
+    test "a declared method under a modeled prefix reaches handle_request/2", %{opts: opts} do
+      for method <- ["tasks/inspect", "tools/inspect"] do
+        conn = post_stateless(opts, method)
+
+        assert conn.status == 200
+        assert %{"id" => 1, "result" => %{"inspected" => ^method}} = JSON.decode!(conn.resp_body)
+      end
+    end
+
     test "a handler error is a JSON-RPC error", %{opts: opts} do
       conn = post_stateless(opts, "skills/get", %{"name" => "missing"})
 
@@ -290,6 +304,20 @@ defmodule Anubis.Server.ExtensionMethodsTest do
       assert result["seen"]["cursor"] == "xyz"
       assert result["seen"]["user"] == "bob"
       refute Map.has_key?(result, "resultType")
+    end
+
+    test "a declared method under a modeled prefix reaches handle_request/2", %{opts: opts} do
+      session_id = initialize(opts)
+
+      for method <- ["tasks/inspect", "tools/inspect"] do
+        conn = post_legacy(opts, session_id, method, %{})
+
+        assert conn.status == 200
+        assert %{"id" => 2, "result" => %{"inspected" => ^method}} = JSON.decode!(conn.resp_body)
+      end
+
+      conn = post_legacy(opts, session_id, "tools/list", %{})
+      assert %{"id" => 2, "result" => %{"tools" => []}} = JSON.decode!(conn.resp_body)
     end
 
     test "a handler error is a JSON-RPC error", %{opts: opts} do
