@@ -22,6 +22,7 @@ defmodule Anubis.Server.Session do
   alias Anubis.Server
   alias Anubis.Server.Context
   alias Anubis.Server.Frame
+  alias Anubis.Server.Handlers
   alias Anubis.Server.Session.Scheduler
   alias Anubis.Server.Session.ServerRequests
   alias Anubis.Server.Session.Tasks
@@ -389,7 +390,7 @@ defmodule Anubis.Server.Session do
   defp admit_request(decoded, transport_context, state) do
     if Stateless.request?(decoded) do
       with {:ok, context} <- Stateless.admit(decoded, state.supported_versions),
-           {:ok, decoded} <- Message.validate_message(decoded, context.protocol_module) do
+           {:ok, decoded} <- Message.validate_message(decoded, context.protocol_module, extension_opts(state)) do
         {:ok, decoded, Stateless.put_context(transport_context, context)}
       end
     else
@@ -427,13 +428,15 @@ defmodule Anubis.Server.Session do
   # instead of dispatched. Responses and errors are version-independent.
   defp revalidate_for_version(decoded, %{protocol_module: nil}), do: {:ok, decoded}
 
-  defp revalidate_for_version(decoded, %{protocol_module: protocol_module}) do
+  defp revalidate_for_version(decoded, %{protocol_module: protocol_module} = state) do
     if Message.is_request(decoded) or Message.is_notification(decoded) do
-      Message.validate_message(decoded, protocol_module)
+      Message.validate_message(decoded, protocol_module, extension_opts(state))
     else
       {:ok, decoded}
     end
   end
+
+  defp extension_opts(state), do: [extension_methods: Handlers.extension_methods(state.server_module)]
 
   defp process_mcp_response(decoded, state) do
     cond do

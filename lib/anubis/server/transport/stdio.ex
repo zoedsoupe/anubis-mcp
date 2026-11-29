@@ -16,6 +16,7 @@ defmodule Anubis.Server.Transport.STDIO do
 
   alias Anubis.MCP.Error
   alias Anubis.MCP.Message
+  alias Anubis.Server.Handlers
   alias Anubis.Server.Registry
   alias Anubis.Server.Transport.Session
   alias Anubis.Telemetry
@@ -225,7 +226,7 @@ defmodule Anubis.Server.Transport.STDIO do
       %{transport: :stdio, message_size: byte_size(data)}
     )
 
-    case Message.decode(data) do
+    case Message.decode(data, extension_methods: Handlers.extension_methods(state.server)) do
       {:ok, messages} ->
         Enum.each(messages, fn message ->
           process_message(message, state)

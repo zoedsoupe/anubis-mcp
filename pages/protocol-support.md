@@ -54,7 +54,7 @@ The 2026 revision replaces the initialize handshake and protocol sessions with s
 | Roots | **Missing** | **Tested** | Current roots require MRTR. Legacy local roots and `roots/list` responses exist. Roots are deprecated upstream. |
 | Sampling | **Partial** | **Partial** | Legacy text/media flows exist. Tool-enabled results are rejected by an inherited schema, and current sampling requires MRTR. Sampling is deprecated upstream. |
 | Elicitation | **Partial** | **Partial** | Legacy form and URL flows have substantial coverage. Current flows depend on missing client MRTR support; URL-mode helpers are incomplete, and mode-mismatch errors need correction. |
-| Extensions | **Partial** | **Partial** | Capability maps can carry extension identifiers, but negotiation, method dispatch, and result handling do not yet form a complete extension boundary. Actual extensions are listed separately below. |
+| Extensions | **Partial** | **Partial** | Capability maps can carry extension identifiers, and servers can declare extension request methods (`:extension_methods`) that pass transport validation and reach `handle_request/2`. Negotiation and result handling do not yet form a complete extension boundary. Actual extensions are listed separately below. |
 
 ### Transports and authorization
 

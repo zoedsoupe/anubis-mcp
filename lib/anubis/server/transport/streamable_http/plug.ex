@@ -46,6 +46,7 @@ if Code.ensure_loaded?(Plug) do
     alias Anubis.MCP.ID
     alias Anubis.MCP.Message
     alias Anubis.Server.Authorization
+    alias Anubis.Server.Handlers
     alias Anubis.Server.Registry
     alias Anubis.Server.Stateless
     alias Anubis.Server.Supervisor, as: ServerSupervisor
@@ -247,7 +248,7 @@ if Code.ensure_loaded?(Plug) do
     defp handle_post(conn, %{session_header: session_header} = opts) do
       with :ok <- validate_accept_header(conn),
            {:ok, body, conn} <- maybe_read_request_body(conn, opts) do
-        case maybe_parse_messages(body) do
+        case maybe_parse_messages(body, opts.server) do
           {:ok, [message]} ->
             session_id = determine_session_id(conn, session_header, message)
             context = build_request_context(conn, Map.get(opts, :auth_claims))
@@ -661,8 +662,8 @@ if Code.ensure_loaded?(Plug) do
       get_or_create_session_id(conn, session_header)
     end
 
-    defp maybe_parse_messages(body) when is_binary(body) do
-      case Message.decode(body) do
+    defp maybe_parse_messages(body, server) when is_binary(body) do
+      case Message.decode(body, extension_methods: Handlers.extension_methods(server)) do
         {:ok, messages} ->
           {:ok, messages}
 
@@ -677,8 +678,8 @@ if Code.ensure_loaded?(Plug) do
       end
     end
 
-    defp maybe_parse_messages(body) when is_map(body) do
-      case Message.validate_message(body) do
+    defp maybe_parse_messages(body, server) when is_map(body) do
+      case Message.validate_message(body, extension_methods: Handlers.extension_methods(server)) do
         {:ok, message} -> {:ok, [message]}
         {:error, reason} -> {:error, reason}
       end

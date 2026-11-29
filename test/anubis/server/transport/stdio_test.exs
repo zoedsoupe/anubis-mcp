@@ -8,6 +8,21 @@ defmodule Anubis.Server.Transport.STDIOTest do
 
   @moduletag capture_log: true
 
+  defmodule SkillsServer do
+    @moduledoc false
+
+    use Anubis.Server,
+      name: "stdio-skills",
+      version: "1.0.0",
+      capabilities: [extensions: %{"io.modelcontextprotocol/skills" => %{}}],
+      extension_methods: ["skills/list"]
+
+    @impl true
+    def handle_request(%{"method" => "skills/list"}, frame) do
+      {:reply, %{"skills" => [%{"name" => "echo"}]}, frame}
+    end
+  end
+
   setup :server_with_stdio_transport
 
   describe "start_link/1" do
@@ -157,6 +172,64 @@ defmodule Anubis.Server.Transport.STDIOTest do
       input(context, JSON.encode!(initialize))
       assert [_, %{"id" => "init", "result" => %{"protocolVersion" => "2025-11-25"}}] = responses(context)
       assert Process.alive?(context.transport)
+    end
+  end
+
+  describe "extension methods" do
+    @describetag server_module: SkillsServer
+
+    test "a declared method reaches handle_request/2 on a session", context do
+      input(context, JSON.encode!(initialize_request("init")))
+      assert %{"result" => %{"protocolVersion" => "2025-11-25"}} = await_response(context, "init")
+
+      input(context, JSON.encode!(%{"jsonrpc" => "2.0", "id" => "skills", "method" => "skills/list"}))
+      assert %{"result" => %{"skills" => [%{"name" => "echo"}]}} = await_response(context, "skills")
+    end
+
+    test "a declared method reaches handle_request/2 as a stateless request", context do
+      meta = %{
+        "io.modelcontextprotocol/protocolVersion" => "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities" => %{}
+      }
+
+      request = %{"jsonrpc" => "2.0", "id" => "skills", "method" => "skills/list", "params" => %{"_meta" => meta}}
+      input(context, JSON.encode!(request))
+
+      assert %{"result" => %{"skills" => [%{"name" => "echo"}], "resultType" => "complete"}} =
+               await_response(context, "skills")
+    end
+
+    test "an undeclared method is still -32601", context do
+      input(context, JSON.encode!(%{"jsonrpc" => "2.0", "id" => "other", "method" => "skills/other"}))
+      assert %{"error" => %{"code" => -32_601}} = await_response(context, "other")
+    end
+  end
+
+  defp initialize_request(id) do
+    %{
+      "jsonrpc" => "2.0",
+      "id" => id,
+      "method" => "initialize",
+      "params" => %{
+        "protocolVersion" => "2025-11-25",
+        "capabilities" => %{},
+        "clientInfo" => %{"name" => "extension-client", "version" => "1.0.0"}
+      }
+    }
+  end
+
+  # Requests are answered from a task the session starts, after the transport
+  # has already gone back to reading.
+  defp await_response(context, id, attempts \\ 100) do
+    case Enum.find(responses(context), &(&1["id"] == id)) do
+      nil when attempts > 0 ->
+        receive do
+        after
+          10 -> await_response(context, id, attempts - 1)
+        end
+
+      response ->
+        response
     end
   end
 
