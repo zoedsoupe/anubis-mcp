@@ -66,6 +66,17 @@ defmodule Anubis.Server.Handlers do
     {:error, Error.protocol(:method_not_found, %{method: method}), frame}
   end
 
+  @doc """
+  The extension request methods `module` declared, or `[]` for a server module
+  that does not define `c:Anubis.Server.extension_methods/0`.
+  """
+  @spec extension_methods(module() | term()) :: [String.t()]
+  def extension_methods(module) when is_atom(module) do
+    if Anubis.exported?(module, :extension_methods, 0), do: module.extension_methods(), else: []
+  end
+
+  def extension_methods(_server), do: []
+
   def get_server_tools(module, frame) do
     tools = Enum.sort_by(module.__components__(:tool) ++ Frame.get_tools(frame), & &1.name)
 

@@ -339,6 +339,38 @@ defmodule MyApp.MCP.Server do
 end
 ```
 
+## Extension methods (Skills)
+
+Some extensions define JSON-RPC methods of their own. The [Skills extension](https://modelcontextprotocol.io/extensions/skills/overview) (`io.modelcontextprotocol/skills`) adds `skills/list` and `skills/get`. Transports reject a method the negotiated protocol version does not model with `-32601`, so list the ones your server implements in `:extension_methods` and answer them in `handle_request/2`:
+
+```elixir
+defmodule MyApp.MCP.Server do
+  use Anubis.Server,
+    name: "skills",
+    version: "1.0.0",
+    capabilities: [extensions: %{"io.modelcontextprotocol/skills" => %{}}],
+    extension_methods: ["skills/list", "skills/get"]
+
+  alias Anubis.MCP.Error
+
+  @impl Anubis.Server
+  def handle_request(%{"method" => "skills/list"}, frame) do
+    {:reply, %{"skills" => MyApp.Skills.list(frame.assigns.tenant)}, frame}
+  end
+
+  def handle_request(%{"method" => "skills/get", "params" => %{"name" => name}}, frame) do
+    case MyApp.Skills.fetch(frame.assigns.tenant, name) do
+      {:ok, skill} -> {:reply, skill, frame}
+      :error -> {:error, Error.protocol(:invalid_params, %{message: "Unknown skill: #{name}"}), frame}
+    end
+  end
+end
+```
+
+Requests your clauses do not match, standard methods included, keep the default routing. A declared method goes through the same transport checks as any other request: authorization, the body limits, and over stateless HTTP the `Mcp-Method` header and the request `_meta`. It reaches the handler with the usual frame, so `frame.assigns` and `Anubis.Server.Frame.authorization/1` work as they do for tools. The stateless era adds `resultType` to the result as it does for every method.
+
+Declared methods are admitted in both protocol eras, but only revision 2026-07-28 advertises `extensions` in the server capabilities, so a legacy client has no way to discover them. The protocol does not model their `params`, so validate them in the handler. A method the protocol already defines cannot be declared.
+
 ## MCP-level logging
 
 Servers with the `:logging` capability can stream log messages to clients over the protocol itself, which is useful when the client is an agent that should see what happened:
