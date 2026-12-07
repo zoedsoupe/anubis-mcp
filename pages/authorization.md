@@ -243,7 +243,7 @@ end
 
 Pre-registered and DCR credentials belong to the issuer that issued them. They are looked up by exact `issuer` and never reused for another authorization server, so store DCR results under `metadata.authorization_server` and pass them back as `:pre_registered_clients`. Pass `dynamic_client_registration: false` to never select DCR. `Registration.deprecated?/1` reports whether a selection uses a deprecated approach.
 
-`ClientMetadata.document/2` builds the document to serve at the CIMD URL. The URL must be `https` with a path, and the document's `client_id` must equal it exactly. `client_name` and `redirect_uris` are required, and shared-secret authentication is rejected. Redirect URIs must be `https`, loopback `http`, or a reverse-domain private-use scheme such as `com.example.app:/callback`; `javascript:`, `data:`, `file:` and other schemes are rejected. `logo_uri`, `client_uri`, `jwks_uri`, `policy_uri` and `tos_uri` must be `https`:
+`ClientMetadata.document/2` builds the document to serve at the CIMD URL. The URL must be `https` with a path, and the document's `client_id` must equal it exactly. `client_name` and `redirect_uris` are required, and shared-secret authentication is rejected. Redirect URIs must be `https` or loopback `http`, as MCP requires; private-use schemes such as `com.example.app:/callback`, `javascript:`, `data:`, `file:` and other schemes are rejected. `logo_uri`, `client_uri`, `jwks_uri`, `policy_uri` and `tos_uri` must be `https`. `jwks` and `jwks_uri` are mutually exclusive, and an inline `jwks` may hold only public keys, since the document is public:
 
 ```elixir
 {:ok, document} =
@@ -253,7 +253,7 @@ Pre-registered and DCR credentials belong to the issuer that issued them. They a
   })
 ```
 
-For DCR, `ClientMetadata.registration_request/1` builds the RFC 7591 request body. It always includes `application_type`, which MCP requires: `"native"` when every redirect URI is loopback HTTP or a custom scheme, `"web"` otherwise, unless you set it explicitly.
+For DCR, `ClientMetadata.registration_request/1` builds the RFC 7591 request body. It always includes `application_type`, which MCP requires: `"native"` when every redirect URI is loopback HTTP, `"web"` otherwise, unless you set it explicitly.
 
 To defend against mix-up attacks (RFC 9207), record `metadata.authorization_server` before redirecting, and compare it with the `iss` parameter of the authorization response before redeeming the code. If `metadata.authorization_response_iss_parameter_supported` is true, reject a response that has no `iss`.
 

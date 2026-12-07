@@ -20,11 +20,16 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
   `2026-07-28`; prefer a Client ID Metadata Document where the authorization
   server supports one.
 
-  Redirect URIs must be `https`, `http` on a loopback host, or a private-use
-  scheme in reverse domain name form such as `com.example.app:/callback`
-  (RFC 8252), with no fragment. Other schemes, including `javascript:`, `data:`
-  and `file:`, are rejected. `client_uri`, `logo_uri`, `policy_uri`, `tos_uri`
-  and `jwks_uri` must be `https` URLs when present.
+  Redirect URIs must be `https`, or `http` on a loopback host, with no fragment:
+  MCP `2026-07-28` requires every redirect URI to be either `localhost` or
+  `https`. Other schemes, including private-use schemes such as
+  `com.example.app:/callback`, `javascript:`, `data:` and `file:`, are rejected.
+  `client_uri`, `logo_uri`, `policy_uri`, `tos_uri` and `jwks_uri` must be
+  `https` URLs when present.
+
+  `jwks` and `jwks_uri` are mutually exclusive. An inline `jwks` must be a JWK Set
+  of public keys only: symmetric (`oct`) keys and keys carrying private members
+  such as `d` are rejected, so a document never publishes signing secrets.
 
   Field names follow RFC 7591. Fields may be given with atom or string keys; the
   result always has string keys, ready to encode as JSON. Fields other than the
@@ -43,6 +48,8 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
   @application_types ["native", "web"]
   @loopback_hosts ["localhost", "127.0.0.1", "::1"]
   @url_fields ["client_uri", "logo_uri", "policy_uri", "tos_uri", "jwks_uri"]
+  # Private or secret JWK members (RFC 7518 sections 6.2.2, 6.3.2 and 6.4.1; RFC 8037).
+  @private_jwk_members ["d", "p", "q", "dp", "dq", "qi", "oth", "k"]
 
   @rfc7591_defaults %{"grant_types" => ["authorization_code"], "response_types" => ["code"]}
   @defaults Map.put(@rfc7591_defaults, "token_endpoint_auth_method", "none")
@@ -94,14 +101,14 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
   @doc """
   Checks that `url` can be used as a Client ID Metadata Document URL.
 
-  It must be an absolute `https` URL with a path other than `/`, no `.` or `..`
+  It must be an absolute `https` URL with a path (`/` counts), no `.` or `..`
   path segments, no fragment and no user information. A query is allowed.
   """
   @spec validate_client_id(term()) :: :ok | {:error, Error.t()}
   def validate_client_id(url) when is_binary(url) do
     case URI.new(url) do
       {:ok, %URI{scheme: "https", host: host, path: path, userinfo: nil, fragment: nil}}
-      when is_binary(host) and host != "" and is_binary(path) and path != "/" ->
+      when is_binary(host) and host != "" and is_binary(path) ->
         check(not (path |> String.split("/") |> Enum.any?(&dot_segment?/1)), "client_id")
 
       _ ->
@@ -119,8 +126,7 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
   Requires `client_name` and `redirect_uris`. MCP clients must send an
   `application_type`, because OpenID Connect servers default it to `"web"`,
   which can reject native-style redirect URIs. When it is not given, it is
-  `"native"` if every redirect URI uses loopback HTTP or a custom scheme, and
-  `"web"` otherwise.
+  `"native"` if every redirect URI uses loopback HTTP, and `"web"` otherwise.
   """
   @spec registration_request(fields()) :: {:ok, map()} | {:error, Error.t()}
   def registration_request(fields) when is_map(fields) do
@@ -138,7 +144,8 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
          :ok <- validate_redirect_uris(document["redirect_uris"]),
          :ok <- check(string_list?(document["grant_types"]), "grant_types"),
          :ok <- check(string_list?(document["response_types"]), "response_types"),
-         :ok <- validate_url_fields(document) do
+         :ok <- validate_url_fields(document),
+         :ok <- validate_jwks(document) do
       check(non_empty_string?(document["token_endpoint_auth_method"]), "token_endpoint_auth_method")
     end
   end
@@ -149,9 +156,8 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
 
   defp validate_redirect_uris(_uris), do: invalid("redirect_uris")
 
-  # An allowlist, not a blocklist: `https`, loopback `http` (RFC 8252 section 7.3), or a
-  # private-use scheme in reverse domain name form (RFC 8252 section 7.1), such as
-  # `com.example.app:/callback`. Rules out `javascript:`, `data:`, `file:` and the like.
+  # An allowlist, not a blocklist: `https` or loopback `http` (RFC 8252 section 7.3), as
+  # MCP requires. Rules out private-use schemes, `javascript:`, `data:`, `file:` and the like.
   defp redirect_uri?(uri) when is_binary(uri) do
     case URI.new(uri) do
       {:ok, %URI{fragment: nil, userinfo: nil} = parsed} -> allowed_redirect?(parsed)
@@ -163,8 +169,30 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
 
   defp allowed_redirect?(%URI{scheme: "https", host: host}), do: is_binary(host) and host != ""
   defp allowed_redirect?(%URI{scheme: "http", host: host}), do: host in @loopback_hosts
-  defp allowed_redirect?(%URI{scheme: scheme}) when is_binary(scheme), do: String.contains?(scheme, ".")
   defp allowed_redirect?(_uri), do: false
+
+  # RFC 7591 section 2: `jwks` and `jwks_uri` must not both be present, and `jwks`
+  # holds the client's public keys. A document is served publicly, so a private or
+  # symmetric key in it would let anyone forge the client's assertions.
+  defp validate_jwks(%{"jwks" => _, "jwks_uri" => _}), do: invalid("jwks")
+  defp validate_jwks(%{"jwks" => jwks}), do: check(public_jwk_set?(jwks), "jwks")
+  defp validate_jwks(_document), do: :ok
+
+  defp public_jwk_set?(jwks) when is_map(jwks) do
+    case stringify(jwks) do
+      %{"keys" => [_ | _] = keys} -> Enum.all?(keys, &public_jwk?/1)
+      _ -> false
+    end
+  end
+
+  defp public_jwk_set?(_jwks), do: false
+
+  defp public_jwk?(key) when is_map(key) do
+    key = stringify(key)
+    non_empty_string?(key["kty"]) and key["kty"] != "oct" and not Enum.any?(@private_jwk_members, &Map.has_key?(key, &1))
+  end
+
+  defp public_jwk?(_key), do: false
 
   # Authorization servers may display or fetch these, so they must be plain https URLs.
   defp validate_url_fields(document) do
@@ -196,13 +224,7 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
     if Enum.all?(redirect_uris, &native_redirect?/1), do: "native", else: "web"
   end
 
-  defp native_redirect?(uri) do
-    case URI.new!(uri) do
-      %URI{scheme: "http", host: host} -> host in @loopback_hosts
-      %URI{scheme: "https"} -> false
-      _custom_scheme -> true
-    end
-  end
+  defp native_redirect?(uri), do: match?(%URI{scheme: "http", host: host} when host in @loopback_hosts, URI.new!(uri))
 
   defp stringify(fields), do: Map.new(fields, fn {key, value} -> {to_string(key), value} end)
 

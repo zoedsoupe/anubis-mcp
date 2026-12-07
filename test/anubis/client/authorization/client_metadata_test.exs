@@ -42,13 +42,12 @@ defmodule Anubis.Client.Authorization.ClientMetadataTest do
       assert {:error, %{data: %{field: "redirect_uris"}}} = ClientMetadata.document(@url, fields)
     end
 
-    test "allows https, loopback http and reverse-domain private-use redirect URIs" do
+    test "allows https and loopback http redirect URIs" do
       uris = [
         "https://app.example.com/callback",
         "http://127.0.0.1:3000/callback",
         "http://localhost/callback",
-        "http://[::1]:8080/callback",
-        "com.example.app:/callback"
+        "http://[::1]:8080/callback"
       ]
 
       assert {:ok, _} = ClientMetadata.document(@url, %{@fields | redirect_uris: uris})
@@ -61,6 +60,7 @@ defmodule Anubis.Client.Authorization.ClientMetadataTest do
             "file:///etc/passwd",
             "vbscript:msgbox(1)",
             "myapp:/callback",
+            "com.example.app:/callback",
             "http://app.example.com/callback",
             "http://10.0.0.1/callback",
             "https://user@app.example.com/callback",
@@ -101,11 +101,58 @@ defmodule Anubis.Client.Authorization.ClientMetadataTest do
 
       assert {:ok, %{"token_endpoint_auth_method" => "private_key_jwt"}} = ClientMetadata.document(@url, fields)
     end
+
+    test "accepts an inline JWK Set of public keys" do
+      rsa = JOSE.JWK.generate_key({:rsa, 2048})
+      ec = JOSE.JWK.generate_key({:ec, "P-256"})
+      keys = for key <- [rsa, ec], do: key |> JOSE.JWK.to_public() |> JOSE.JWK.to_map() |> elem(1)
+      fields = Map.merge(@fields, %{token_endpoint_auth_method: "private_key_jwt", jwks: %{"keys" => keys}})
+
+      assert {:ok, %{"jwks" => %{"keys" => ^keys}}} = ClientMetadata.document(@url, fields)
+      assert {:ok, _} = ClientMetadata.document(@url, %{fields | jwks: %{keys: keys}})
+    end
+
+    test "rejects private, symmetric and malformed inline keys" do
+      {_, private_rsa} = {:rsa, 2048} |> JOSE.JWK.generate_key() |> JOSE.JWK.to_map()
+      {_, private_ec} = {:ec, "P-256"} |> JOSE.JWK.generate_key() |> JOSE.JWK.to_map()
+      {_, symmetric} = {:oct, 32} |> JOSE.JWK.generate_key() |> JOSE.JWK.to_map()
+      {_, public} = {:ec, "P-256"} |> JOSE.JWK.generate_key() |> JOSE.JWK.to_public() |> JOSE.JWK.to_map()
+
+      for jwks <- [
+            %{"keys" => [private_rsa]},
+            %{"keys" => [public, private_ec]},
+            %{"keys" => [symmetric]},
+            %{"keys" => [Map.delete(public, "kty")]},
+            %{"keys" => []},
+            %{"keys" => ["not a key"]},
+            [public],
+            "https://app.example.com/jwks"
+          ] do
+        fields = Map.merge(@fields, %{token_endpoint_auth_method: "private_key_jwt", jwks: jwks})
+        assert {:error, %{data: %{field: "jwks"}}} = ClientMetadata.document(@url, fields), inspect(jwks)
+        assert {:error, %{data: %{field: "jwks"}}} = ClientMetadata.registration_request(fields), inspect(jwks)
+      end
+    end
+
+    test "rejects jwks together with jwks_uri" do
+      {_, public} = {:ec, "P-256"} |> JOSE.JWK.generate_key() |> JOSE.JWK.to_public() |> JOSE.JWK.to_map()
+
+      fields =
+        Map.merge(@fields, %{
+          token_endpoint_auth_method: "private_key_jwt",
+          jwks: %{"keys" => [public]},
+          jwks_uri: "https://app.example.com/jwks"
+        })
+
+      assert {:error, %{data: %{field: "jwks"}}} = ClientMetadata.document(@url, fields)
+      assert {:error, %{data: %{field: "jwks"}}} = ClientMetadata.registration_request(fields)
+    end
   end
 
   describe "validate_client_id/1" do
     test "accepts https URLs with a path, with or without a query" do
       assert :ok = ClientMetadata.validate_client_id(@url)
+      assert :ok = ClientMetadata.validate_client_id("https://app.example.com/")
       assert :ok = ClientMetadata.validate_client_id("https://app.example.com:8443/client?v=1")
     end
 
@@ -113,7 +160,6 @@ defmodule Anubis.Client.Authorization.ClientMetadataTest do
       for url <- [
             "http://app.example.com/client.json",
             "https://app.example.com",
-            "https://app.example.com/",
             "https://app.example.com/a/../client.json",
             "https://app.example.com/./client.json",
             "https://app.example.com/a/%2e%2e/client.json",
@@ -163,8 +209,8 @@ defmodule Anubis.Client.Authorization.ClientMetadataTest do
   end
 
   describe "registration_request/1" do
-    test "infers application_type native for loopback and custom-scheme redirects" do
-      fields = %{@fields | redirect_uris: ["http://127.0.0.1:3000/cb", "http://localhost/cb", "com.example.app:/cb"]}
+    test "infers application_type native for loopback redirects" do
+      fields = %{@fields | redirect_uris: ["http://127.0.0.1:3000/cb", "http://localhost/cb", "http://[::1]/cb"]}
       assert {:ok, request} = ClientMetadata.registration_request(fields)
       assert request["application_type"] == "native"
       refute Map.has_key?(request, "client_id")

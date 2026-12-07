@@ -80,7 +80,7 @@ defmodule Anubis.Client.Authorization.RegistrationTest do
   end
 
   test "rejects an invalid metadata document URL even when it would not be used" do
-    for url <- ["http://app.example.com/client.json", "https://app.example.com", "https://app.example.com/"] do
+    for url <- ["http://app.example.com/client.json", "https://app.example.com", "https://app.example.com/./c.json"] do
       opts = [client_id_metadata_document: url, pre_registered_clients: %{@issuer => %{client_id: "static"}}]
       assert {:error, %{reason: :invalid_client_metadata}} = Registration.select(metadata(), opts)
     end

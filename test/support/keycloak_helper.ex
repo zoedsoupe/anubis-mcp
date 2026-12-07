@@ -162,11 +162,11 @@ defmodule KeycloakHelper do
          {:ok, resp} <- post_form(form_action(page), %{username: @user, password: @password}, jar),
          {:ok, callback} <- follow(resp, cookies(resp, jar), redirect_uri, 5),
          params = URI.decode_query(URI.parse(callback).query || ""),
-         true <- params["state"] == state || {:error, :state_mismatch},
+         {:ok, code} <- validate_callback(params, state, metadata),
          {:ok, token} <-
            post_form(metadata.token_endpoint, %{
              grant_type: "authorization_code",
-             code: params["code"],
+             code: code,
              redirect_uri: redirect_uri,
              client_id: client_id,
              code_verifier: verifier,
@@ -175,6 +175,30 @@ defmodule KeycloakHelper do
       {:ok, %{callback: params, status: token.status, token: JSON.decode!(token.body)}}
     end
   end
+
+  @doc """
+  Validates the parameters sent to the redirect URI before any token request.
+
+  MCP requires checking `iss` first: when present it must equal the issuer from the
+  authorization server metadata exactly, and it must be present when the server
+  advertises `authorization_response_iss_parameter_supported`. This applies to
+  error responses too. Then `state` must match, and the response must carry a code.
+  """
+  def validate_callback(params, state, metadata) do
+    with :ok <- validate_iss(params["iss"], metadata),
+         :ok <- if(params["state"] == state, do: :ok, else: {:error, :state_mismatch}) do
+      case params do
+        %{"error" => error} -> {:error, {:authorization_error, error}}
+        %{"code" => code} when is_binary(code) and code != "" -> {:ok, code}
+        _ -> {:error, :missing_code}
+      end
+    end
+  end
+
+  defp validate_iss(nil, %{authorization_response_iss_parameter_supported: true}), do: {:error, :missing_iss}
+  defp validate_iss(nil, _metadata), do: :ok
+  defp validate_iss(iss, %{authorization_server: iss}), do: :ok
+  defp validate_iss(_iss, _metadata), do: {:error, :issuer_mismatch}
 
   # Follows Keycloak's own redirects and accepts the consent screen until the
   # browser would land on the client's redirect URI.
