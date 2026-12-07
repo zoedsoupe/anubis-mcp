@@ -2,8 +2,11 @@ defmodule Anubis.Client.Authorization do
   @moduledoc """
   Discovers the OAuth configuration of a protected MCP HTTP endpoint.
 
-  Discovery stops at validated metadata: consent, client registration, PKCE,
-  token storage and refresh belong to the host application's OAuth client.
+  Discovery stops at validated metadata. `Anubis.Client.Authorization.Registration`
+  then selects a client registration approach, and
+  `Anubis.Client.Authorization.ClientMetadata` builds the documents it needs.
+  Consent, performing the registration request, PKCE, token storage and refresh
+  belong to the host application's OAuth client.
   Uses an application-owned Finch pool, just like the HTTP transport.
   """
 
@@ -33,7 +36,8 @@ defmodule Anubis.Client.Authorization do
     "response_types_supported" => {:required, {:list, :string}},
     "code_challenge_methods_supported" => {:list, :string},
     "token_endpoint_auth_methods_supported" => {:list, :string},
-    "client_id_metadata_document_supported" => :boolean
+    "client_id_metadata_document_supported" => :boolean,
+    "authorization_response_iss_parameter_supported" => :boolean
   })
 
   @doc """
@@ -58,6 +62,11 @@ defmodule Anubis.Client.Authorization do
   Metadata requests carry no credentials, do not follow redirects and accept at most
   1 MiB. Discovery falls back on 404/405; invalid documents fail validation. Missing
   metadata returns an error and does not establish that authorization is unnecessary.
+  Authorization servers that do not advertise `S256` in `code_challenge_methods_supported`
+  are refused with `:pkce_not_supported`.
+
+  Pass the result to `Anubis.Client.Authorization.Registration.select/2` to choose
+  how the host's OAuth client identifies itself to the authorization server.
 
   Errors are `Anubis.MCP.Error` structs. A multiple-issuer error includes
   `data.authorization_servers` so the host can select one and retry.
@@ -127,6 +136,7 @@ defmodule Anubis.Client.Authorization do
   defp validate_server(document, issuer, opts) do
     with {:ok, server} <- validate_schema(:server, document),
          true <- server["issuer"] == issuer,
+         :ok <- validate_pkce(server),
          :ok <- validate_endpoints(server, opts) do
       {:ok, server}
     else
@@ -134,6 +144,14 @@ defmodule Anubis.Client.Authorization do
       {:error, _} = error -> error
     end
   end
+
+  # MCP clients must refuse to proceed when the authorization server does not
+  # advertise PKCE support, and must use S256 when they can.
+  defp validate_pkce(%{"code_challenge_methods_supported" => methods}) when is_list(methods) do
+    if "S256" in methods, do: :ok, else: error(:pkce_not_supported, %{code_challenge_methods_supported: methods})
+  end
+
+  defp validate_pkce(_server), do: error(:pkce_not_supported, %{code_challenge_methods_supported: nil})
 
   defp validate_endpoints(server, opts) do
     ["authorization_endpoint", "token_endpoint", "registration_endpoint"]
@@ -238,9 +256,10 @@ defmodule Anubis.Client.Authorization do
       scopes_supported: resource["scopes_supported"] || [],
       grant_types_supported: server["grant_types_supported"] || ["authorization_code", "implicit"],
       response_types_supported: server["response_types_supported"],
-      code_challenge_methods_supported: server["code_challenge_methods_supported"] || [],
+      code_challenge_methods_supported: server["code_challenge_methods_supported"],
       token_endpoint_auth_methods_supported: server["token_endpoint_auth_methods_supported"] || ["client_secret_basic"],
       client_id_metadata_document_supported: server["client_id_metadata_document_supported"] || false,
+      authorization_response_iss_parameter_supported: server["authorization_response_iss_parameter_supported"] || false,
       challenge: challenge
     }
   end

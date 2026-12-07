@@ -217,4 +217,44 @@ Metadata requests carry no bearer tokens or other credentials, do not follow red
 
 Configure `:finch_name` and `:http_options` to use an application-owned pool and override the timeouts. Raising them or using `:infinity` relaxes or disables the corresponding protection. `:url_policy` accepts a `fn url -> :ok | {:error, reason} end` callback before every metadata fetch. Hosts accepting untrusted MCP URLs must apply their own egress policy, including private-address and DNS-rebinding restrictions; HTTPS and identifier validation alone do not provide SSRF protection.
 
-Consent UI, client registration, PKCE, token storage and refresh remain the responsibility of the host application's OAuth client. Discovery does not acquire tokens or implement the server-side features tracked in #261.
+MCP clients must use PKCE with `S256`. Discovery refuses an authorization server whose metadata omits `code_challenge_methods_supported` or does not list `S256`, with reason `:pkce_not_supported`.
+
+### Client registration
+
+MCP `2026-07-28` deprecates Dynamic Client Registration (DCR) in favour of Client ID Metadata Documents (CIMD). DCR remains available for backwards compatibility. `Anubis.Client.Authorization.Registration.select/2` applies the spec's priority order to the discovered metadata:
+
+1. pre-registered credentials for that authorization server's `issuer`;
+2. a Client ID Metadata Document, if the server sets `client_id_metadata_document_supported`;
+3. Dynamic Client Registration, if the server has a `registration_endpoint`.
+
+```elixir
+alias Anubis.Client.Authorization.{ClientMetadata, Registration}
+
+case Registration.select(metadata,
+       pre_registered_clients: %{"https://auth.example.com" => %{client_id: "abc"}},
+       client_id_metadata_document: "https://app.example.com/oauth/client.json"
+     ) do
+  {:ok, {:pre_registered, credentials}} -> credentials
+  {:ok, {:client_id_metadata_document, client_id}} -> %{client_id: client_id}
+  {:ok, {:dynamic_client_registration, endpoint}} -> register_and_store(endpoint, metadata.authorization_server)
+  {:error, %{reason: :client_registration_unavailable}} -> ask_user_for_client_details()
+end
+```
+
+Pre-registered and DCR credentials belong to the issuer that issued them. They are looked up by exact `issuer` and never reused for another authorization server, so store DCR results under `metadata.authorization_server` and pass them back as `:pre_registered_clients`. Pass `dynamic_client_registration: false` to never select DCR. `Registration.deprecated?/1` reports whether a selection uses a deprecated approach.
+
+`ClientMetadata.document/2` builds the document to serve at the CIMD URL. The URL must be `https` with a path, and the document's `client_id` must equal it exactly. `client_name` and `redirect_uris` are required, and shared-secret authentication is rejected. Redirect URIs must be `https`, loopback `http`, or a reverse-domain private-use scheme such as `com.example.app:/callback`; `javascript:`, `data:`, `file:` and other schemes are rejected. `logo_uri`, `client_uri`, `jwks_uri`, `policy_uri` and `tos_uri` must be `https`:
+
+```elixir
+{:ok, document} =
+  ClientMetadata.document("https://app.example.com/oauth/client.json", %{
+    client_name: "Example MCP Client",
+    redirect_uris: ["https://app.example.com/oauth/callback"]
+  })
+```
+
+For DCR, `ClientMetadata.registration_request/1` builds the RFC 7591 request body. It always includes `application_type`, which MCP requires: `"native"` when every redirect URI is loopback HTTP or a custom scheme, `"web"` otherwise, unless you set it explicitly.
+
+To defend against mix-up attacks (RFC 9207), record `metadata.authorization_server` before redirecting, and compare it with the `iss` parameter of the authorization response before redeeming the code. If `metadata.authorization_response_iss_parameter_supported` is true, reject a response that has no `iss`.
+
+Consent UI, sending the registration request, PKCE, token storage and refresh remain the responsibility of the host application's OAuth client. Authorization-server support for CIMD is tracked in #261.
