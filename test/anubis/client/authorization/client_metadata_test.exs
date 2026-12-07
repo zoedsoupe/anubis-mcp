@@ -140,6 +140,23 @@ defmodule Anubis.Client.Authorization.ClientMetadataTest do
                ClientMetadata.validate_document(%{document | "client_id" => @url <> "?"}, @url)
     end
 
+    test "applies RFC 7591 defaults to a static document without grant or response types" do
+      document = %{
+        "client_id" => @url,
+        "client_name" => "Example",
+        "redirect_uris" => ["https://app.example.com/callback"],
+        "token_endpoint_auth_method" => "none"
+      }
+
+      assert :ok = ClientMetadata.validate_document(document, @url)
+
+      assert {:error, %{data: %{field: "token_endpoint_auth_method"}}} =
+               ClientMetadata.validate_document(Map.delete(document, "token_endpoint_auth_method"), @url)
+
+      assert {:error, %{data: %{field: "grant_types"}}} =
+               ClientMetadata.validate_document(Map.put(document, "grant_types", []), @url)
+    end
+
     test "rejects non-map documents" do
       assert {:error, %{data: %{field: "document"}}} = ClientMetadata.validate_document("{}", @url)
     end

@@ -44,11 +44,8 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
   @loopback_hosts ["localhost", "127.0.0.1", "::1"]
   @url_fields ["client_uri", "logo_uri", "policy_uri", "tos_uri", "jwks_uri"]
 
-  @defaults %{
-    "grant_types" => ["authorization_code"],
-    "response_types" => ["code"],
-    "token_endpoint_auth_method" => "none"
-  }
+  @rfc7591_defaults %{"grant_types" => ["authorization_code"], "response_types" => ["code"]}
+  @defaults Map.put(@rfc7591_defaults, "token_endpoint_auth_method", "none")
 
   @doc """
   Builds a Client ID Metadata Document served at `client_id`.
@@ -74,9 +71,17 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
 
   The URL must be a valid client identifier (see `validate_client_id/1`), and the
   document's `client_id` must equal it exactly, with no normalization.
+  `grant_types` and `response_types` may be omitted, as RFC 7591 defaults them;
+  `token_endpoint_auth_method` is required, because its RFC 7591 default
+  (`client_secret_basic`) needs a shared secret.
   """
   @spec validate_document(map(), String.t()) :: :ok | {:error, Error.t()}
   def validate_document(document, url) when is_map(document) do
+    # RFC 7591 defaults omitted grant_types and response_types. The default
+    # token_endpoint_auth_method (client_secret_basic) is not allowed in a document,
+    # so that one stays required.
+    document = Map.merge(@rfc7591_defaults, document)
+
     with :ok <- validate_client_id(url),
          :ok <- check(document["client_id"] == url, "client_id"),
          :ok <- validate_common(document) do

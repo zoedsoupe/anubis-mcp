@@ -64,7 +64,7 @@ defmodule Anubis.Client.Authorization.KeycloakTest do
     end
 
     http = start_server(:http, [])
-    https = start_server(:https, certfile: cert("cert.pem"), keyfile: cert("key.pem"))
+    https = start_server(:https, ip: document_server_ip(), certfile: cert("cert.pem"), keyfile: cert("key.pem"))
 
     realm = "anubis-#{System.unique_integer([:positive])}"
     issuer = "#{KeycloakHelper.base_url()}/realms/#{realm}"
@@ -182,9 +182,19 @@ defmodule Anubis.Client.Authorization.KeycloakTest do
 
   defp start_server(scheme, options) do
     ref = Module.concat(__MODULE__, scheme)
-    {:ok, _} = apply(Plug.Cowboy, scheme, [Resource, [], [ref: ref, ip: {127, 0, 0, 1}, port: 0] ++ options])
+    {:ok, _} = apply(Plug.Cowboy, scheme, [Resource, [], Keyword.merge([ref: ref, ip: {127, 0, 0, 1}, port: 0], options)])
     on_exit(fn -> Plug.Cowboy.shutdown(ref) end)
     :ranch.get_port(ref)
+  end
+
+  # Keycloak fetches the metadata document from inside its container. Docker Desktop
+  # forwards host.docker.internal to the host's loopback; on Linux it is the bridge
+  # address (host-gateway), which a loopback-only listener would refuse.
+  defp document_server_ip do
+    case :os.type() do
+      {:unix, :linux} -> {0, 0, 0, 0}
+      _ -> {127, 0, 0, 1}
+    end
   end
 
   defp cert(name) do

@@ -30,6 +30,8 @@ fi
 
 extra_args=()
 # Docker Desktop resolves host.docker.internal already; Linux needs the mapping.
+# host-gateway is the bridge address, so on Linux the tests' HTTPS document
+# server listens on all interfaces (see keycloak_test.exs).
 if [ "$(uname)" = "Linux" ]; then
   extra_args+=(--add-host=host.docker.internal:host-gateway)
 fi
@@ -37,7 +39,8 @@ fi
 docker rm -f anubis-keycloak >/dev/null 2>&1 || true
 
 # Both features go in one flag: Keycloak keeps only the last --features option.
-docker run -d --name anubis-keycloak -p "127.0.0.1:$port:8080" "${extra_args[@]}" \
+# ${arr[@]+...} keeps an empty array from tripping `set -u` in bash 3.2 (macOS /bin/bash).
+docker run -d --name anubis-keycloak -p "127.0.0.1:$port:8080" ${extra_args[@]+"${extra_args[@]}"} \
   -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin \
   -v "$dir/cert.pem:/opt/keycloak/conf/truststore/anubis.pem:ro" \
   "$image" start-dev \
