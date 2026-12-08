@@ -56,8 +56,9 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
   @application_types ["native", "web"]
   @loopback_hosts ["localhost", "127.0.0.1", "::1"]
   @url_fields ["client_uri", "logo_uri", "policy_uri", "tos_uri", "jwks_uri"]
-  # Private or secret JWK members (RFC 7518 sections 6.2.2, 6.3.2 and 6.4.1; RFC 8037).
-  @private_jwk_members ["d", "p", "q", "dp", "dq", "qi", "oth", "k"]
+  # Private or secret JWK members (RFC 7518 sections 6.2.2, 6.3.2 and 6.4.1; RFC 8037;
+  # RFC 9964 section 3 for `priv`, the seed of an AKP key such as ML-DSA).
+  @private_jwk_members ["d", "p", "q", "dp", "dq", "qi", "oth", "k", "priv"]
   # Required public members by key type (RFC 7518 sections 6.2.1 and 6.3.1; RFC 8037
   # section 2). All are base64url values except `crv`, which names a curve.
   @public_jwk_members %{"EC" => ["crv", "x", "y"], "OKP" => ["crv", "x"], "RSA" => ["n", "e"]}
@@ -110,17 +111,15 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
 
   Field names may be atoms or strings. A document that has the same field under
   both, such as `:jwks` and `"jwks"`, is rejected with `field: "document"`,
-  because only one of the two values would be checked.
+  because only one of the two values would be checked. The same holds inside
+  `jwks`, with `field: "jwks"`.
   """
   @spec validate_document(map(), String.t()) :: :ok | {:error, Error.t()}
   def validate_document(document, url) when is_map(document) do
     # Checks look fields up by string name, so an atom-keyed `:client_secret` or
     # `:jwks` must not slip past them.
-    fields = stringify(document)
-    unambiguous? = map_size(fields) == map_size(document)
-    document = Map.merge(@rfc7591_defaults, fields)
-
-    with :ok <- check(unambiguous?, "document"),
+    with {:ok, fields} <- unambiguous(document, "document"),
+         document = Map.merge(@rfc7591_defaults, fields),
          :ok <- validate_client_id(url),
          :ok <- check(document["client_id"] == url, "client_id"),
          :ok <- validate_common(document),
@@ -218,9 +217,11 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
   defp validate_jwks(%{"jwks" => jwks}), do: check(public_jwk_set?(jwks), "jwks")
   defp validate_jwks(_document), do: :ok
 
+  # `jwks` is passed through as given, so every map in it is checked for names given
+  # under both an atom and a string key, such as `"keys"` and `:keys`.
   defp public_jwk_set?(jwks) when is_map(jwks) do
-    case stringify(jwks) do
-      %{"keys" => [_ | _] = keys} -> Enum.all?(keys, &public_jwk?/1)
+    case unambiguous(jwks, "jwks") do
+      {:ok, %{"keys" => [_ | _] = keys}} -> Enum.all?(keys, &public_jwk?/1)
       _ -> false
     end
   end
@@ -228,11 +229,15 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
   defp public_jwk_set?(_jwks), do: false
 
   defp public_jwk?(key) when is_map(key) do
-    key = stringify(key)
+    case unambiguous(key, "jwks") do
+      {:ok, key} ->
+        non_empty_string?(key["kty"]) and key["kty"] != "oct" and
+          not Enum.any?(@private_jwk_members, &Map.has_key?(key, &1)) and
+          Enum.all?(Map.get(@public_jwk_members, key["kty"], []), &public_jwk_member?(&1, key[&1]))
 
-    non_empty_string?(key["kty"]) and key["kty"] != "oct" and
-      not Enum.any?(@private_jwk_members, &Map.has_key?(key, &1)) and
-      Enum.all?(Map.get(@public_jwk_members, key["kty"], []), &public_jwk_member?(&1, key[&1]))
+      _ ->
+        false
+    end
   end
 
   defp public_jwk?(_key), do: false
@@ -306,6 +311,13 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
   defp native_redirect?(uri), do: match?(%URI{scheme: "http", host: host} when host in @loopback_hosts, URI.new!(uri))
 
   defp stringify(fields), do: Map.new(fields, fn {key, value} -> {to_string(key), value} end)
+
+  # A string-keyed copy of `map`, unless a name appears under both an atom and a string
+  # key: only one of the two values would be checked, while both would be encoded.
+  defp unambiguous(map, field) do
+    fields = stringify(map)
+    if map_size(fields) == map_size(map), do: {:ok, fields}, else: invalid(field)
+  end
 
   defp non_empty_string?(value), do: is_binary(value) and String.trim(value) != ""
   defp string_list?(value), do: is_list(value) and value != [] and Enum.all?(value, &non_empty_string?/1)

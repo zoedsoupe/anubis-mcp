@@ -177,6 +177,11 @@ defmodule Anubis.Client.Authorization.ClientMetadataTest do
       # Key types this module does not know are only checked for private members.
       unknown = %{"kty" => "AKP", "alg" => "ML-DSA-44", "pub" => "AQAB"}
       assert {:ok, _} = ClientMetadata.document(@url, Map.put(fields, :jwks, %{"keys" => [unknown]}))
+
+      # RFC 9964: `priv` is the private seed of an AKP key.
+      private = Map.put(fields, :jwks, %{"keys" => [Map.put(unknown, "priv", "AQAB")]})
+      assert {:error, %{data: %{field: "jwks"}}} = ClientMetadata.document(@url, private)
+      assert {:error, %{data: %{field: "jwks"}}} = ClientMetadata.registration_request(private)
     end
 
     test "rejects jwks together with jwks_uri" do
@@ -312,6 +317,19 @@ defmodule Anubis.Client.Authorization.ClientMetadataTest do
       }
 
       assert {:error, %{data: %{field: "document"}}} = ClientMetadata.validate_document(document, @url)
+
+      # jwks is passed through as given, so the same check applies inside it.
+      for jwks <- [
+            %{"keys" => [public], keys: [private]},
+            %{"keys" => [Map.put(public, :kty, "EC")]}
+          ] do
+        nested = document |> Map.delete(:jwks) |> Map.put("jwks", jwks)
+        fields = Map.put(@fields, :jwks, jwks)
+
+        assert {:error, %{data: %{field: "jwks"}}} = ClientMetadata.validate_document(nested, @url), inspect(jwks)
+        assert {:error, %{data: %{field: "jwks"}}} = ClientMetadata.document(@url, fields), inspect(jwks)
+        assert {:error, %{data: %{field: "jwks"}}} = ClientMetadata.registration_request(fields), inspect(jwks)
+      end
     end
 
     test "rejects non-map documents" do
