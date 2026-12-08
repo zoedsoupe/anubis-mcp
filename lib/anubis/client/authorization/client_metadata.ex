@@ -4,7 +4,9 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
 
   A Client ID Metadata Document is a JSON document the client serves at an HTTPS
   URL, and that URL is its `client_id`. Authorization servers that advertise
-  `client_id_metadata_document_supported` fetch it in place of a registration step:
+  `client_id_metadata_document_supported` fetch it in place of a registration step.
+  This module follows `draft-ietf-oauth-client-id-metadata-document-03`, the
+  latest draft; MCP `2026-07-28` cites `-00`.
 
       {:ok, document} =
         ClientMetadata.document("https://app.example.com/oauth/client.json", %{
@@ -31,6 +33,11 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
   of public keys only: symmetric (`oct`) keys and keys carrying private members
   such as `d` are rejected, so a document never publishes signing secrets.
 
+  A document declares its token endpoint authentication methods in
+  `token_endpoint_auth_methods_supported`, as the draft recommends. The singular
+  `token_endpoint_auth_method` is NOT RECOMMENDED by the draft; when present it
+  must be one of the listed methods.
+
   Field names follow RFC 7591. Fields may be given with atom or string keys; the
   result always has string keys, ready to encode as JSON. Fields other than the
   ones validated here are passed through unchanged.
@@ -52,22 +59,35 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
   @private_jwk_members ["d", "p", "q", "dp", "dq", "qi", "oth", "k"]
 
   @rfc7591_defaults %{"grant_types" => ["authorization_code"], "response_types" => ["code"]}
-  @defaults Map.put(@rfc7591_defaults, "token_endpoint_auth_method", "none")
+  @document_defaults Map.put(@rfc7591_defaults, "token_endpoint_auth_methods_supported", ["none"])
+  @registration_defaults Map.put(@rfc7591_defaults, "token_endpoint_auth_method", "none")
 
   @doc """
   Builds a Client ID Metadata Document served at `client_id`.
 
-  Requires `client_name` and `redirect_uris`. Defaults `grant_types` to
-  `["authorization_code"]`, `response_types` to `["code"]` and
-  `token_endpoint_auth_method` to `"none"`. A document has no shared secret, so
-  `client_secret` and the `client_secret_*` authentication methods are rejected;
-  use `"none"` or `"private_key_jwt"` with `jwks_uri` or `jwks`.
+  Requires `client_name` and `redirect_uris`, which MCP requires of clients.
+  Defaults `grant_types` to `["authorization_code"]`, `response_types` to
+  `["code"]` and `token_endpoint_auth_methods_supported` to `["none"]`. Given
+  only the singular `token_endpoint_auth_method`, the list is derived from it.
+
+  A document has no shared secret, so `client_secret` and the `client_secret_*`
+  authentication methods are rejected; use `"none"`, or `"private_key_jwt"` with
+  `jwks_uri` or `jwks`.
   """
   @spec document(String.t(), fields()) :: {:ok, map()} | {:error, Error.t()}
   def document(client_id, fields) when is_map(fields) do
+    fields = stringify(fields)
+
+    fields =
+      case fields do
+        %{"token_endpoint_auth_methods_supported" => _} -> fields
+        %{"token_endpoint_auth_method" => method} -> Map.put(fields, "token_endpoint_auth_methods_supported", [method])
+        _ -> fields
+      end
+
     document =
-      @defaults
-      |> Map.merge(stringify(fields))
+      @document_defaults
+      |> Map.merge(fields)
       |> Map.put("client_id", client_id)
 
     with :ok <- validate_document(document, client_id), do: {:ok, document}
@@ -78,21 +98,21 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
 
   The URL must be a valid client identifier (see `validate_client_id/1`), and the
   document's `client_id` must equal it exactly, with no normalization.
-  `grant_types` and `response_types` may be omitted, as RFC 7591 defaults them;
-  `token_endpoint_auth_method` is required, because its RFC 7591 default
-  (`client_secret_basic`) needs a shared secret.
+  `grant_types` and `response_types` may be omitted, as RFC 7591 defaults them.
+  Without `token_endpoint_auth_methods_supported` or `token_endpoint_auth_method`,
+  the method is `"none"`, as the draft requires; the RFC 7591 default
+  (`client_secret_basic`) does not apply. A document that declares
+  `private_key_jwt` must carry `jwks` or `jwks_uri`.
   """
   @spec validate_document(map(), String.t()) :: :ok | {:error, Error.t()}
   def validate_document(document, url) when is_map(document) do
-    # RFC 7591 defaults omitted grant_types and response_types. The default
-    # token_endpoint_auth_method (client_secret_basic) is not allowed in a document,
-    # so that one stays required.
     document = Map.merge(@rfc7591_defaults, document)
 
     with :ok <- validate_client_id(url),
          :ok <- check(document["client_id"] == url, "client_id"),
-         :ok <- validate_common(document) do
-      validate_no_shared_secret(document)
+         :ok <- validate_common(document),
+         :ok <- validate_no_shared_secret(document) do
+      validate_auth_methods(document)
     end
   end
 
@@ -101,14 +121,16 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
   @doc """
   Checks that `url` can be used as a Client ID Metadata Document URL.
 
-  It must be an absolute `https` URL with a path (`/` counts), no `.` or `..`
-  path segments, no fragment and no user information. A query is allowed.
+  It must be an absolute `https` URL with a path other than `/`, no `.` or `..`
+  path segments, no fragment and no user information. A port is allowed. A
+  query is allowed too, although the draft says a client identifier SHOULD NOT
+  have one.
   """
   @spec validate_client_id(term()) :: :ok | {:error, Error.t()}
   def validate_client_id(url) when is_binary(url) do
     case URI.new(url) do
       {:ok, %URI{scheme: "https", host: host, path: path, userinfo: nil, fragment: nil}}
-      when is_binary(host) and host != "" and is_binary(path) ->
+      when is_binary(host) and host != "" and is_binary(path) and path != "/" ->
         check(not (path |> String.split("/") |> Enum.any?(&dot_segment?/1)), "client_id")
 
       _ ->
@@ -130,10 +152,11 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
   """
   @spec registration_request(fields()) :: {:ok, map()} | {:error, Error.t()}
   def registration_request(fields) when is_map(fields) do
-    request = Map.merge(@defaults, stringify(fields))
+    request = Map.merge(@registration_defaults, stringify(fields))
 
     with :ok <- check(not Map.has_key?(request, "client_id"), "client_id"),
-         :ok <- validate_common(request) do
+         :ok <- validate_common(request),
+         :ok <- check(non_empty_string?(request["token_endpoint_auth_method"]), "token_endpoint_auth_method") do
       request = Map.put_new_lazy(request, "application_type", fn -> application_type(request["redirect_uris"]) end)
       with :ok <- check(request["application_type"] in @application_types, "application_type"), do: {:ok, request}
     end
@@ -144,9 +167,8 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
          :ok <- validate_redirect_uris(document["redirect_uris"]),
          :ok <- check(string_list?(document["grant_types"]), "grant_types"),
          :ok <- check(string_list?(document["response_types"]), "response_types"),
-         :ok <- validate_url_fields(document),
-         :ok <- validate_jwks(document) do
-      check(non_empty_string?(document["token_endpoint_auth_method"]), "token_endpoint_auth_method")
+         :ok <- validate_url_fields(document) do
+      validate_jwks(document)
     end
   end
 
@@ -215,10 +237,37 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
   defp dot_segment?(segment), do: String.downcase(segment) in [".", "..", "%2e", "%2e%2e", ".%2e", "%2e."]
 
   defp validate_no_shared_secret(document) do
-    with :ok <- check(not Enum.any?(@shared_secret_fields, &Map.has_key?(document, &1)), "client_secret") do
-      check(document["token_endpoint_auth_method"] not in @shared_secret_methods, "token_endpoint_auth_method")
+    with :ok <- check(not Enum.any?(@shared_secret_fields, &Map.has_key?(document, &1)), "client_secret"),
+         :ok <- check(document["token_endpoint_auth_method"] not in @shared_secret_methods, "token_endpoint_auth_method") do
+      methods = document["token_endpoint_auth_methods_supported"]
+
+      check(
+        not (is_list(methods) and Enum.any?(methods, &(&1 in @shared_secret_methods))),
+        "token_endpoint_auth_methods_supported"
+      )
     end
   end
+
+  # Draft -03 section 5: the plural property is preferred; the singular, when present
+  # alongside it, must be one of its values; with neither, the method is "none".
+  defp validate_auth_methods(document) do
+    singular = document["token_endpoint_auth_method"]
+
+    with :ok <- check(is_nil(singular) or non_empty_string?(singular), "token_endpoint_auth_method"),
+         {:ok, methods} <- declared_auth_methods(document),
+         :ok <- check(is_nil(singular) or singular in methods, "token_endpoint_auth_method") do
+      check("private_key_jwt" not in methods or has_keys?(document), "jwks")
+    end
+  end
+
+  defp declared_auth_methods(%{"token_endpoint_auth_methods_supported" => methods}) do
+    if string_list?(methods), do: {:ok, methods}, else: invalid("token_endpoint_auth_methods_supported")
+  end
+
+  defp declared_auth_methods(%{"token_endpoint_auth_method" => method}), do: {:ok, [method]}
+  defp declared_auth_methods(_document), do: {:ok, ["none"]}
+
+  defp has_keys?(document), do: Map.has_key?(document, "jwks") or Map.has_key?(document, "jwks_uri")
 
   defp application_type(redirect_uris) do
     if Enum.all?(redirect_uris, &native_redirect?/1), do: "native", else: "web"

@@ -16,8 +16,19 @@ defmodule Anubis.Client.Authorization.ClientMetadataTest do
                "redirect_uris" => ["https://app.example.com/callback"],
                "grant_types" => ["authorization_code"],
                "response_types" => ["code"],
-               "token_endpoint_auth_method" => "none"
+               "token_endpoint_auth_methods_supported" => ["none"]
              }
+    end
+
+    test "derives token_endpoint_auth_methods_supported from a singular method" do
+      fields =
+        Map.merge(@fields, %{token_endpoint_auth_method: "private_key_jwt", jwks_uri: "https://app.example.com/jwks"})
+
+      assert {:ok, %{"token_endpoint_auth_methods_supported" => ["private_key_jwt"]}} =
+               ClientMetadata.document(@url, fields)
+
+      fields = Map.put(@fields, :token_endpoint_auth_methods_supported, ["private_key_jwt", "none"])
+      assert {:error, %{data: %{field: "jwks"}}} = ClientMetadata.document(@url, fields)
     end
 
     test "passes through other metadata and accepts string keys" do
@@ -92,6 +103,9 @@ defmodule Anubis.Client.Authorization.ClientMetadataTest do
       for method <- ["client_secret_basic", "client_secret_post", "client_secret_jwt"] do
         assert {:error, %{data: %{field: "token_endpoint_auth_method"}}} =
                  ClientMetadata.document(@url, Map.put(@fields, :token_endpoint_auth_method, method))
+
+        assert {:error, %{data: %{field: "token_endpoint_auth_methods_supported"}}} =
+                 ClientMetadata.document(@url, Map.put(@fields, :token_endpoint_auth_methods_supported, ["none", method]))
       end
     end
 
@@ -152,7 +166,6 @@ defmodule Anubis.Client.Authorization.ClientMetadataTest do
   describe "validate_client_id/1" do
     test "accepts https URLs with a path, with or without a query" do
       assert :ok = ClientMetadata.validate_client_id(@url)
-      assert :ok = ClientMetadata.validate_client_id("https://app.example.com/")
       assert :ok = ClientMetadata.validate_client_id("https://app.example.com:8443/client?v=1")
     end
 
@@ -160,6 +173,8 @@ defmodule Anubis.Client.Authorization.ClientMetadataTest do
       for url <- [
             "http://app.example.com/client.json",
             "https://app.example.com",
+            "https://app.example.com/",
+            "https://app.example.com/?v=1",
             "https://app.example.com/a/../client.json",
             "https://app.example.com/./client.json",
             "https://app.example.com/a/%2e%2e/client.json",
@@ -190,17 +205,42 @@ defmodule Anubis.Client.Authorization.ClientMetadataTest do
       document = %{
         "client_id" => @url,
         "client_name" => "Example",
-        "redirect_uris" => ["https://app.example.com/callback"],
-        "token_endpoint_auth_method" => "none"
+        "redirect_uris" => ["https://app.example.com/callback"]
       }
 
       assert :ok = ClientMetadata.validate_document(document, @url)
 
-      assert {:error, %{data: %{field: "token_endpoint_auth_method"}}} =
-               ClientMetadata.validate_document(Map.delete(document, "token_endpoint_auth_method"), @url)
-
       assert {:error, %{data: %{field: "grant_types"}}} =
                ClientMetadata.validate_document(Map.put(document, "grant_types", []), @url)
+    end
+
+    test "treats a document without an authentication method as none, not client_secret_basic" do
+      document = %{"client_id" => @url, "client_name" => "Example", "redirect_uris" => ["https://app.example.com/cb"]}
+
+      assert :ok = ClientMetadata.validate_document(document, @url)
+      assert :ok = ClientMetadata.validate_document(Map.put(document, "token_endpoint_auth_method", "none"), @url)
+    end
+
+    test "checks token_endpoint_auth_methods_supported and its consistency with the singular" do
+      document = %{"client_id" => @url, "client_name" => "Example", "redirect_uris" => ["https://app.example.com/cb"]}
+      plural = Map.put(document, "token_endpoint_auth_methods_supported", ["none", "tls_client_auth"])
+
+      assert :ok = ClientMetadata.validate_document(plural, @url)
+      assert :ok = ClientMetadata.validate_document(Map.put(plural, "token_endpoint_auth_method", "none"), @url)
+
+      assert {:error, %{data: %{field: "token_endpoint_auth_method"}}} =
+               ClientMetadata.validate_document(Map.put(plural, "token_endpoint_auth_method", "private_key_jwt"), @url)
+
+      for invalid <- [[], "none", [""], [1]] do
+        assert {:error, %{data: %{field: "token_endpoint_auth_methods_supported"}}} =
+                 ClientMetadata.validate_document(
+                   Map.put(document, "token_endpoint_auth_methods_supported", invalid),
+                   @url
+                 )
+      end
+
+      assert {:error, %{data: %{field: "jwks"}}} =
+               ClientMetadata.validate_document(Map.put(document, "token_endpoint_auth_method", "private_key_jwt"), @url)
     end
 
     test "rejects non-map documents" do
