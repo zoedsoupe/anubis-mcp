@@ -66,6 +66,22 @@ defmodule Anubis.AuthorizationServer.ClientTest do
     end
   end
 
+  test "defaults the token endpoint auth method by source" do
+    metadata = %{client_id: "c", redirect_uris: ["https://app.example.com/cb"]}
+
+    # RFC 7591 default: a stored registration without a method is not a public client.
+    assert {:ok, %Client{token_endpoint_auth_method: "client_secret_basic"}} = Client.new(metadata, :pre_registered)
+    assert {:ok, %Client{token_endpoint_auth_method: "none"}} = Client.new(metadata, :client_id_metadata_document)
+
+    for source <- [:pre_registered, :client_id_metadata_document] do
+      assert {:ok, %Client{token_endpoint_auth_method: "none"}} =
+               Client.new(Map.put(metadata, :token_endpoint_auth_method, "none"), source)
+
+      assert {:ok, %Client{token_endpoint_auth_method: "private_key_jwt"}} =
+               Client.new(metadata, source, token_endpoint_auth_method: "private_key_jwt")
+    end
+  end
+
   test "flags clients whose redirect URIs are all on loopback hosts" do
     assert client(["http://127.0.0.1:3000/cb", "http://localhost/cb", "http://[::1]/cb"]).localhost_only?
     refute client(["http://127.0.0.1:3000/cb", "https://app.example.com/cb"]).localhost_only?

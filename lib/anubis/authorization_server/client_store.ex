@@ -22,6 +22,9 @@ defmodule Anubis.AuthorizationServer.ClientStore do
   carry any other RFC 7591 field, with atom or string keys. Clients registered
   through the deprecated Dynamic Client Registration belong here too.
 
+  A client without `token_endpoint_auth_method` authenticates with
+  `client_secret_basic`, the RFC 7591 default. Store `"none"` for public clients.
+
   A store may also hold `https` client IDs: the Client ID Metadata Document draft
   allows associating a client identifier URL with metadata by other means. Those
   are returned as pre-registered clients without a fetch. Client IDs the server

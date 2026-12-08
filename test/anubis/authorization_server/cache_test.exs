@@ -72,5 +72,14 @@ defmodule Anubis.AuthorizationServer.CacheTest do
       assert {:ok, %{expires_at: expires_at}} = Cache.ETS.get(table, "a")
       assert expires_at > System.system_time(:second) + 60
     end
+
+    test "stays bounded under concurrent writers", %{table: table, client: client} do
+      1..50
+      |> Task.async_stream(&Cache.ETS.put(table, "client-#{&1}", entry(client, 60, 120)), max_concurrency: 50)
+      |> Stream.run()
+
+      assert :ets.info(table, :size) == 2
+      assert_raise ArgumentError, fn -> :ets.insert(table, {"direct", entry(client, 60, 120)}) end
+    end
   end
 end

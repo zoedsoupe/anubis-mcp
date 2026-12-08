@@ -267,7 +267,7 @@ Anubis does not run an authorization server, but `Anubis.AuthorizationServer` of
 
 ### Advertising support
 
-`Anubis.AuthorizationServer.Metadata.build/1` builds RFC 8414 metadata. It sets `client_id_metadata_document_supported: true` and `code_challenge_methods_supported: ["S256"]`, and refuses a list without `S256`, since MCP clients refuse such servers. It also sets `authorization_response_iss_parameter_supported: true`, so your authorization responses, including error responses, must carry `iss` (RFC 9207). CIMD draft `-03` makes `iss` mandatory for servers that accept CIMD, so the builder refuses `false` while `client_id_metadata_document_supported` is `true`. `registration_endpoint` is omitted unless given, as Dynamic Client Registration is deprecated. `Anubis.AuthorizationServer.WellKnown` serves the document:
+`Anubis.AuthorizationServer.Metadata.build/1` builds RFC 8414 metadata. It sets `client_id_metadata_document_supported: true` and `code_challenge_methods_supported: ["S256"]`, and refuses a list without `S256`, since MCP clients refuse such servers. It also sets `authorization_response_iss_parameter_supported: true`, so your authorization responses, including error responses, must carry `iss` (RFC 9207). CIMD draft `-03` makes `iss` mandatory for servers that accept CIMD, so the builder refuses `false` while `client_id_metadata_document_supported` is `true`. `registration_endpoint` is omitted unless given, as Dynamic Client Registration is deprecated. Further fields go in `:extra`; a field that has an option, such as `registration_endpoint`, must be passed as that option so it is validated. `Anubis.AuthorizationServer.WellKnown` serves the document:
 
 ```elixir
 # Phoenix router
@@ -280,7 +280,7 @@ get "/.well-known/oauth-authorization-server", Anubis.AuthorizationServer.WellKn
 
 ### Resolving clients
 
-`Anubis.AuthorizationServer.Clients.resolve/3` resolves the `client_id` of an authorization or token request. It asks your `Anubis.AuthorizationServer.ClientStore` first, keyed by issuer and client ID, so pre-registered (and DCR) clients of one issuer are never used for another. Otherwise an `https` client ID is fetched and validated as a Client ID Metadata Document:
+`Anubis.AuthorizationServer.Clients.resolve/3` resolves the `client_id` of an authorization or token request. It asks your `Anubis.AuthorizationServer.ClientStore` first, keyed by issuer and client ID, so pre-registered (and DCR) clients of one issuer are never used for another. A stored client without `token_endpoint_auth_method` authenticates with `client_secret_basic`, the RFC 7591 default, so store `"none"` for public clients. Otherwise an `https` client ID is fetched and validated as a Client ID Metadata Document:
 
 ```elixir
 alias Anubis.AuthorizationServer
@@ -317,7 +317,7 @@ A document is accepted when:
 
 Every failure is an `Anubis.MCP.Error` with `data.oauth_error` (`"invalid_client"`, or `"invalid_request"` for a redirect URI mismatch) and `data.transient`. `AuthorizationServer.error_response/1` maps it to a token endpoint response, with `503` for transient failures. A `:client_id_mismatch` means the document no longer describes this client: revoke its refresh tokens.
 
-Valid documents are cached according to `Cache-Control` (`max-age`, `s-maxage`, `no-store`, `no-cache` and `Age`), with a 5-minute default and a 24-hour maximum. Errors and invalid documents are never cached. When a re-fetch fails transiently, the stale client is served for up to an hour (`:max_stale`); a terminal failure removes it. `Anubis.AuthorizationServer.Cache.ETS` is bounded and single-node; implement `Anubis.AuthorizationServer.Cache` to share a cache between nodes.
+Valid documents are cached according to `Cache-Control` (`max-age`, `s-maxage`, `no-store`, `no-cache` and `Age`), with a 5-minute default and a 24-hour maximum. Errors and invalid documents are never cached. When a re-fetch fails transiently, the stale client is served for up to an hour (`:max_stale`); a terminal failure removes it, and so does a refreshed document that must not be cached. A cached document is validated again on every call, under that call's options, so issuers that support different methods or grant types can share a cache. `Anubis.AuthorizationServer.Cache.ETS` is bounded and single-node; implement `Anubis.AuthorizationServer.Cache` to share a cache between nodes.
 
 `Client.validate_redirect_uri/3` requires an exact string match, except that a loopback `http` redirect URI may use any port (RFC 8252). The consent screen must show the redirect URI's hostname (`Client.redirect_uri_host/1`), and should show the client ID's (`Client.client_id_host/1`), not just the self-declared `client_name`. Warn the user when `client.localhost_only?` is true: any program on their machine could receive the authorization code. Scope consent to at least the pair of client ID and `resource`.
 

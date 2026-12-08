@@ -55,6 +55,11 @@ defmodule Anubis.AuthorizationServer.ClientsTest do
     assert client.trust == :trusted
     assert client.token_endpoint_auth_method == "client_secret_basic"
     assert client.redirect_uris == ["https://static.example.com/callback"]
+
+    # A stored registration without a method keeps the RFC 7591 default.
+    assert {:ok, %Client{token_endpoint_auth_method: "client_secret_basic"}} =
+             Clients.resolve(@issuer, "https://partner.example.com/client.json", client_store: store())
+
     assert_received {:store_lookup, @issuer, "static-client"}
   end
 

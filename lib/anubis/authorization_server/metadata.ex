@@ -47,6 +47,15 @@ defmodule Anubis.AuthorizationServer.Metadata do
     :service_documentation
   ]
 
+  # Every metadata field that is an option, and so is validated or defaulted here.
+  @option_fields ~w(
+    issuer authorization_endpoint token_endpoint registration_endpoint jwks_uri
+    revocation_endpoint introspection_endpoint service_documentation scopes_supported
+    response_types_supported grant_types_supported token_endpoint_auth_methods_supported
+    code_challenge_methods_supported client_id_metadata_document_supported
+    authorization_response_iss_parameter_supported
+  )
+
   defschema(:options_schema, [
     {:issuer, {:required, :string}},
     {:authorization_endpoint, {:required, :string}},
@@ -71,8 +80,9 @@ defmodule Anubis.AuthorizationServer.Metadata do
   Builds the metadata document, with string keys.
 
   Takes the RFC 8414 fields as options (`:issuer`, `:authorization_endpoint` and
-  `:token_endpoint` are required), and `:extra`, a map of further fields merged
-  first, so it cannot override the validated ones.
+  `:token_endpoint` are required), and `:extra`, a map of further fields. A field
+  that is an option must be passed as one, where it is validated: `:extra` is
+  rejected if it contains it, for example a `registration_endpoint`.
 
   The issuer must be an `https` URL without query or fragment, and every endpoint
   an `https` URL. Pass `allow_insecure_localhost: true` to allow `http` on
@@ -81,6 +91,8 @@ defmodule Anubis.AuthorizationServer.Metadata do
   @spec build(keyword()) :: {:ok, map()} | {:error, Error.t()}
   def build(opts) when is_list(opts) do
     with {:ok, opts} <- parse(opts),
+         extra = stringify(opts[:extra]),
+         :ok <- check(not Enum.any?(@option_fields, &Map.has_key?(extra, &1)), :extra),
          :ok <- validate_issuer(opts),
          :ok <- validate_urls(opts),
          :ok <- check("S256" in opts[:code_challenge_methods_supported], :code_challenge_methods_supported),
@@ -95,7 +107,7 @@ defmodule Anubis.AuthorizationServer.Metadata do
         |> Enum.reject(fn {_key, value} -> is_nil(value) end)
         |> Map.new(fn {key, value} -> {Atom.to_string(key), value} end)
 
-      {:ok, Map.merge(stringify(opts[:extra]), metadata)}
+      {:ok, Map.merge(extra, metadata)}
     end
   end
 

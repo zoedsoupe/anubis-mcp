@@ -29,7 +29,10 @@ defmodule Anubis.AuthorizationServer.ClientIdMetadataDocument do
 
   When a re-fetch fails transiently, a stale cached client is still returned,
   for up to `:max_stale` seconds after it expired. Terminal failures remove the
-  cached entry. A `:client_id_mismatch` failure means the document changed owner:
+  cached entry, and so does a successful response that must not be cached.
+
+  A cached document is validated again on every call, under that call's options,
+  so issuers with different supported methods or grant types can share a cache. A `:client_id_mismatch` failure means the document changed owner:
   revoke the client's outstanding refresh tokens.
 
   Most `Anubis.AuthorizationServer.Clients.resolve/3` callers do not call this
@@ -96,7 +99,7 @@ defmodule Anubis.AuthorizationServer.ClientIdMetadataDocument do
     with :ok <- validate_client_id(client_id, opts),
          {:ok, trust} <- trust(client_id, opts) do
       case cached(client_id, opts) do
-        {:fresh, client} -> {:ok, %{client | trust: trust}}
+        {:fresh, entry} -> serve(entry, client_id, trust, opts)
         stale -> fetch_and_cache(client_id, stale, trust, opts)
       end
     end
@@ -104,6 +107,9 @@ defmodule Anubis.AuthorizationServer.ClientIdMetadataDocument do
 
   @doc """
   Validates a fetched `document` for the client identifier URL `url`, and builds a client.
+
+  The document is a decoded JSON object, so every key must be a string; a map
+  with any other key is rejected with `field: "document"`.
 
   Checks, following MCP `2026-07-28` and the Client ID Metadata Document draft:
 
@@ -130,7 +136,11 @@ defmodule Anubis.AuthorizationServer.ClientIdMetadataDocument do
   def validate(document, url, opts \\ [])
 
   def validate(%{} = document, url, opts) do
-    with :ok <- check(document["client_id"] == url, :client_id_mismatch),
+    # The steps below read fields by string name. validate_metadata/2 and Client.new/3
+    # also accept atom keys, so a mixed map would be validated as one thing and read
+    # as another.
+    with :ok <- check(Enum.all?(Map.keys(document), &is_binary/1), :invalid_client_metadata, %{field: "document"}),
+         :ok <- check(document["client_id"] == url, :client_id_mismatch),
          :ok <- validate_metadata(document, url),
          {:ok, auth_method} <- select_auth_method(document, opts),
          {:ok, grant_types} <-
@@ -166,10 +176,17 @@ defmodule Anubis.AuthorizationServer.ClientIdMetadataDocument do
   defp cached(client_id, opts) do
     with {module, cache} <- Keyword.get(opts, :cache),
          {:ok, entry} <- module.get(cache, client_id) do
-      if entry.expires_at > now(), do: {:fresh, entry.client}, else: {:stale, entry.client}
+      if entry.expires_at > now(), do: {:fresh, entry}, else: {:stale, entry}
     else
       _ -> :miss
     end
+  end
+
+  # The cached client was built under the options of the call that fetched it: its
+  # authentication method, grant types and response types depend on them. Build it
+  # again from the document under the options of this call.
+  defp serve(entry, client_id, trust, opts) do
+    with {:ok, client} <- validate(entry.client.metadata, client_id, opts), do: {:ok, %{client | trust: trust}}
   end
 
   defp fetch_and_cache(client_id, stale, trust, opts) do
@@ -178,9 +195,8 @@ defmodule Anubis.AuthorizationServer.ClientIdMetadataDocument do
         store(client_id, client, ttl, opts)
         {:ok, %{client | trust: trust}}
 
-      {:error, %Error{data: %{transient: true}}} when is_tuple(stale) ->
-        {:stale, client} = stale
-        {:ok, %{client | trust: trust}}
+      {:error, %Error{data: %{transient: true}}} = error ->
+        serve_stale(stale, client_id, trust, opts, error)
 
       {:error, %Error{data: %{transient: false}}} = error ->
         delete(client_id, opts)
@@ -190,6 +206,18 @@ defmodule Anubis.AuthorizationServer.ClientIdMetadataDocument do
         error
     end
   end
+
+  # The entry was within its discard time when it was read, but the fetch took time since.
+  defp serve_stale({:stale, %{discard_at: discard_at} = entry}, client_id, trust, opts, error) do
+    with true <- discard_at > now(),
+         {:ok, client} <- serve(entry, client_id, trust, opts) do
+      {:ok, client}
+    else
+      _ -> error
+    end
+  end
+
+  defp serve_stale(_miss, _client_id, _trust, _opts, error), do: error
 
   defp fetch(client_id, opts) do
     fetcher = Keyword.get(opts, :fetch, &SafeFetch.get/2)
@@ -230,7 +258,9 @@ defmodule Anubis.AuthorizationServer.ClientIdMetadataDocument do
     end
   end
 
-  defp store(_client_id, _client, 0, _opts), do: :ok
+  # Not cacheable. Drop an earlier entry too: the document may have changed, and the
+  # old one would otherwise be served as stale when a later fetch fails.
+  defp store(client_id, _client, 0, opts), do: delete(client_id, opts)
 
   defp store(client_id, client, ttl, opts) do
     with {module, cache} <- Keyword.get(opts, :cache) do

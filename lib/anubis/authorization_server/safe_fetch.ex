@@ -82,7 +82,7 @@ defmodule Anubis.AuthorizationServer.SafeFetch do
   end
 
   defp resolve_name(host, deadline, opts) do
-    resolver = Keyword.get(opts, :resolver, &getaddrs(&1, remaining(deadline)))
+    resolver = Keyword.get(opts, :resolver, &getaddrs(&1, deadline))
 
     case resolver.(host) do
       {:ok, [_ | _] = addresses} -> {:ok, Enum.uniq(addresses)}
@@ -91,12 +91,21 @@ defmodule Anubis.AuthorizationServer.SafeFetch do
     end
   end
 
-  defp getaddrs(host, timeout) do
+  defp getaddrs(host, deadline) do
     name = String.to_charlist(host)
 
-    case {:inet.getaddrs(name, :inet, timeout), :inet.getaddrs(name, :inet6, timeout)} do
+    case {lookup(name, :inet, deadline), lookup(name, :inet6, deadline)} do
       {{:error, reason}, {:error, _}} -> {:error, reason}
       {ipv4, ipv6} -> {:ok, addresses(ipv4) ++ addresses(ipv6)}
+    end
+  end
+
+  # :inet.getaddrs/3 starts a timer of its own on every call, so each lookup gets
+  # only what is left of the overall budget, and none runs once it is spent.
+  defp lookup(name, family, deadline) do
+    case remaining(deadline) do
+      0 -> {:error, :timeout}
+      timeout -> :inet.getaddrs(name, family, timeout)
     end
   end
 
@@ -182,8 +191,10 @@ defmodule Anubis.AuthorizationServer.SafeFetch do
     max_bytes = Keyword.get(opts, :max_bytes, @default_max_bytes)
 
     case response do
+      # A status starts a new response. Dropping the headers collected so far keeps
+      # those of an informational (1xx) response out of the final one.
       {:status, ^ref, status} ->
-        handle_responses(rest, conn, ref, %{acc | status: status}, deadline, opts)
+        handle_responses(rest, conn, ref, %{acc | status: status, headers: []}, deadline, opts)
 
       {:headers, ^ref, headers} ->
         headers = acc.headers ++ Enum.map(headers, fn {name, value} -> {String.downcase(name), value} end)

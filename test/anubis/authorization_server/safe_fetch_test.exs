@@ -51,6 +51,20 @@ defmodule Anubis.AuthorizationServer.SafeFetchTest do
     refute_received {:tls_document_request, _}
   end
 
+  test "returns only the final response's headers after an informational response" do
+    {server, opts} =
+      start(fn _ ->
+        {:raw,
+         [
+           "HTTP/1.1 103 Early Hints\r\ncontent-type: text/html\r\nlink: </style.css>; rel=preload\r\n\r\n",
+           "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}"
+         ]}
+      end)
+
+    assert {:ok, %{status: 200, body: "{}", headers: headers}} = SafeFetch.get(server.url <> "/client.json", opts)
+    assert headers == [{"content-type", "application/json"}, {"content-length", "2"}]
+  end
+
   test "refuses loopback addresses unless allowed" do
     {server, opts} = start(fn _ -> json("{}") end)
     opts = Keyword.delete(opts, :allow_loopback)
@@ -88,6 +102,11 @@ defmodule Anubis.AuthorizationServer.SafeFetchTest do
 
     assert {:error, %Error{reason: :dns_resolution_failed}} =
              SafeFetch.get("https://client.test/x", resolver: fn _ -> {:ok, []} end)
+  end
+
+  test "does not start a DNS lookup once the time budget is spent" do
+    assert {:error, %Error{reason: :dns_resolution_failed, data: %{original_reason: :timeout, transient: true}}} =
+             SafeFetch.get("https://client.test/x", timeout: 0)
   end
 
   test "rejects a body larger than max_bytes" do

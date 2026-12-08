@@ -12,7 +12,9 @@ defmodule Anubis.AuthorizationServer.Client do
       already filtered to what the authorization server supports.
     * `token_endpoint_auth_method` - the method selected for this client. For
       `"none"`, reject token requests that present client credentials with
-      `invalid_client`.
+      `invalid_client`. A pre-registered client that stores no method gets
+      `"client_secret_basic"`, the RFC 7591 default; a Client ID Metadata
+      Document without one gets `"none"`.
     * `trust` - `:trusted` or `:unverified`, from the host's trust policy. Pre-registered
       clients are `:trusted`.
     * `localhost_only?` - every redirect URI is on a loopback host. The consent
@@ -69,6 +71,11 @@ defmodule Anubis.AuthorizationServer.Client do
   Builds a client from string- or atom-keyed registration metadata.
 
   `client_id` and a non-empty list of `redirect_uris` strings are required.
+
+  Without a `token_endpoint_auth_method`, in `metadata` or in `opts`, the method
+  depends on `source`: `"client_secret_basic"` for `:pre_registered` (RFC 7591
+  section 2), so a confidential client is never treated as a public one, and
+  `"none"` for `:client_id_metadata_document`, as its draft requires.
   """
   @spec new(map(), source(), keyword()) :: {:ok, t()} | {:error, Error.t()}
   def new(metadata, source, opts \\ []) when is_map(metadata) do
@@ -85,7 +92,11 @@ defmodule Anubis.AuthorizationServer.Client do
          grant_types: Keyword.get(opts, :grant_types, metadata["grant_types"] || ["authorization_code"]),
          response_types: Keyword.get(opts, :response_types, metadata["response_types"] || ["code"]),
          token_endpoint_auth_method:
-           Keyword.get(opts, :token_endpoint_auth_method, metadata["token_endpoint_auth_method"] || "none"),
+           Keyword.get(
+             opts,
+             :token_endpoint_auth_method,
+             metadata["token_endpoint_auth_method"] || default_auth_method(source)
+           ),
          scope: metadata["scope"],
          jwks: metadata["jwks"],
          jwks_uri: metadata["jwks_uri"],
@@ -102,6 +113,9 @@ defmodule Anubis.AuthorizationServer.Client do
        })}
     end
   end
+
+  defp default_auth_method(:pre_registered), do: "client_secret_basic"
+  defp default_auth_method(:client_id_metadata_document), do: "none"
 
   @doc """
   Checks the `redirect_uri` of an authorization request against the client's

@@ -176,6 +176,20 @@ defmodule Anubis.AuthorizationServer.ClientIdMetadataDocumentTest do
     test "rejects non-map documents" do
       assert {:error, %Error{reason: :invalid_client_metadata}} = CIMD.validate(["not", "a", "map"], @url)
     end
+
+    test "rejects documents with keys that are not strings" do
+      # Otherwise the atom-keyed method would be validated, but "none" selected.
+      mixed =
+        document()
+        |> Map.delete("token_endpoint_auth_methods_supported")
+        |> Map.merge(%{
+          token_endpoint_auth_methods_supported: ["private_key_jwt"],
+          jwks_uri: "https://app.example.com/jwks"
+        })
+
+      assert {:error, %Error{reason: :invalid_client_metadata, data: %{field: "document", oauth_error: "invalid_client"}}} =
+               CIMD.validate(mixed, @url)
+    end
   end
 
   describe "resolve/2" do
@@ -303,6 +317,97 @@ defmodule Anubis.AuthorizationServer.ClientIdMetadataDocumentTest do
       assert {:ok, _} = CIMD.resolve(@url, fetch: fetch, cache: cache)
 
       for _ <- 1..4, do: assert_received({:fetched, @url})
+    end
+
+    test "validates cached documents again under the options of each call" do
+      cache = start_cache()
+
+      doc =
+        document(%{
+          "token_endpoint_auth_methods_supported" => ["none", "private_key_jwt"],
+          "jwks_uri" => "https://app.example.com/jwks",
+          "grant_types" => ["authorization_code", "refresh_token"]
+        })
+
+      cached = fn _, _ -> flunk("cached") end
+
+      assert {:ok, %Client{token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"]}} =
+               CIMD.resolve(@url, fetch: stub([doc]), cache: cache)
+
+      assert {:ok, %Client{token_endpoint_auth_method: "private_key_jwt", grant_types: ["authorization_code"]}} =
+               CIMD.resolve(@url,
+                 fetch: cached,
+                 cache: cache,
+                 token_endpoint_auth_methods_supported: ["private_key_jwt"],
+                 grant_types_supported: ["authorization_code"]
+               )
+
+      # A policy that rejects the document does not evict it for the others.
+      assert {:error, %Error{reason: :unsupported_token_endpoint_auth_method}} =
+               CIMD.resolve(@url, fetch: cached, cache: cache, token_endpoint_auth_methods_supported: ["tls_client_auth"])
+
+      assert {:ok, %Client{token_endpoint_auth_method: "none"}} = CIMD.resolve(@url, fetch: cached, cache: cache)
+    end
+
+    test "validates a stale client again before serving it on a transient failure" do
+      cache = {Cache.ETS, table} = start_cache()
+      {:ok, client} = CIMD.validate(document(), @url)
+      now = System.system_time(:second)
+      Cache.ETS.put(table, @url, %{client: client, expires_at: now - 1, discard_at: now + 60})
+      transient = fn _, _ -> {:ok, response("", [], 503)} end
+
+      assert {:error, %Error{reason: :client_metadata_http_error, data: %{transient: true}}} =
+               CIMD.resolve(@url,
+                 fetch: transient,
+                 cache: cache,
+                 token_endpoint_auth_methods_supported: ["private_key_jwt"]
+               )
+
+      assert {:ok, %Client{}} = CIMD.resolve(@url, fetch: transient, cache: cache)
+    end
+
+    test "drops the previous entry when a refreshed document must not be cached" do
+      cache = {Cache.ETS, table} = start_cache()
+      {:ok, old} = CIMD.validate(document(%{"redirect_uris" => ["https://app.example.com/old"]}), @url)
+      now = System.system_time(:second)
+      Cache.ETS.put(table, @url, %{client: old, expires_at: now - 1, discard_at: now + 60})
+
+      refreshed = document(%{"redirect_uris" => ["https://app.example.com/new"]})
+      headers = [{"content-type", "application/json"}, {"cache-control", "no-store"}]
+      fetch = stub([{:ok, response(JSON.encode!(refreshed), headers)}, {:ok, response("", [], 503)}])
+
+      assert {:ok, %Client{redirect_uris: ["https://app.example.com/new"]}} =
+               CIMD.resolve(@url, fetch: fetch, cache: cache)
+
+      assert :error = Cache.ETS.get(table, @url)
+      assert {:error, %Error{data: %{transient: true}}} = CIMD.resolve(@url, fetch: fetch, cache: cache)
+    end
+
+    test "does not serve a stale client past its discard time" do
+      defmodule LaxCache do
+        @moduledoc false
+        # Returns its entry whatever its age, as if it had expired during the fetch.
+        @behaviour Cache
+
+        @impl true
+        def get(entry, _client_id), do: {:ok, entry}
+        @impl true
+        def put(_entry, _client_id, _new), do: :ok
+        @impl true
+        def delete(_entry, _client_id), do: :ok
+      end
+
+      {:ok, client} = CIMD.validate(document(), @url)
+      now = System.system_time(:second)
+      transient = fn _, _ -> {:ok, response("", [], 503)} end
+
+      discarded = %{client: client, expires_at: now - 10, discard_at: now - 1}
+
+      assert {:error, %Error{reason: :client_metadata_http_error, data: %{transient: true}}} =
+               CIMD.resolve(@url, fetch: transient, cache: {LaxCache, discarded})
+
+      assert {:ok, %Client{}} =
+               CIMD.resolve(@url, fetch: transient, cache: {LaxCache, %{discarded | discard_at: now + 60}})
     end
 
     test "serves a stale client on transient failures, and drops it on terminal ones" do

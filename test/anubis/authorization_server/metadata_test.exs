@@ -44,12 +44,24 @@ defmodule Anubis.AuthorizationServer.MetadataTest do
              Metadata.build(opts(registration_endpoint: @issuer <> "/register"))
   end
 
-  test "merges extra fields without letting them override validated ones" do
+  test "merges extra fields, but not fields that are options" do
     assert {:ok, metadata} =
-             Metadata.build(opts(extra: %{"ui_locales_supported" => ["en"], issuer: "https://evil.example"}))
+             Metadata.build(opts(extra: %{"ui_locales_supported" => ["en"], op_tos_uri: @issuer <> "/tos"}))
 
     assert metadata["ui_locales_supported"] == ["en"]
-    assert metadata["issuer"] == @issuer
+    assert metadata["op_tos_uri"] == @issuer <> "/tos"
+
+    # An option passed through :extra would skip validation, or be silently overridden.
+    for extra <- [
+          %{"registration_endpoint" => "http://registration.example/register"},
+          %{jwks_uri: "http://auth.example.com/jwks"},
+          %{issuer: "https://evil.example"},
+          %{"code_challenge_methods_supported" => ["plain"]}
+        ] do
+      assert {:error, %Error{reason: :invalid_authorization_server_metadata, data: %{field: "extra"}}} =
+               Metadata.build(opts(extra: extra)),
+             inspect(extra)
+    end
   end
 
   test "requires S256 PKCE" do
