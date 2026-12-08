@@ -217,4 +217,108 @@ Metadata requests carry no bearer tokens or other credentials, do not follow red
 
 Configure `:finch_name` and `:http_options` to use an application-owned pool and override the timeouts. Raising them or using `:infinity` relaxes or disables the corresponding protection. `:url_policy` accepts a `fn url -> :ok | {:error, reason} end` callback before every metadata fetch. Hosts accepting untrusted MCP URLs must apply their own egress policy, including private-address and DNS-rebinding restrictions; HTTPS and identifier validation alone do not provide SSRF protection.
 
-Consent UI, client registration, PKCE, token storage and refresh remain the responsibility of the host application's OAuth client. Discovery does not acquire tokens or implement the server-side features tracked in #261.
+MCP clients must use PKCE with `S256`. Discovery refuses an authorization server whose metadata omits `code_challenge_methods_supported` or does not list `S256`, with reason `:pkce_not_supported`.
+
+### Client registration
+
+MCP `2026-07-28` deprecates Dynamic Client Registration (DCR) in favour of Client ID Metadata Documents (CIMD). DCR remains available for backwards compatibility. `Anubis.Client.Authorization.Registration.select/2` applies the spec's priority order to the discovered metadata:
+
+1. pre-registered credentials for that authorization server's `issuer`;
+2. a Client ID Metadata Document, if the server sets `client_id_metadata_document_supported`;
+3. Dynamic Client Registration, if the server has a `registration_endpoint`.
+
+```elixir
+alias Anubis.Client.Authorization.{ClientMetadata, Registration}
+
+case Registration.select(metadata,
+       pre_registered_clients: %{"https://auth.example.com" => %{client_id: "abc"}},
+       client_id_metadata_document: "https://app.example.com/oauth/client.json"
+     ) do
+  {:ok, {:pre_registered, credentials}} -> credentials
+  {:ok, {:client_id_metadata_document, client_id}} -> %{client_id: client_id}
+  {:ok, {:dynamic_client_registration, endpoint}} -> register_and_store(endpoint, metadata.authorization_server)
+  {:error, %{reason: :client_registration_unavailable}} -> ask_user_for_client_details()
+end
+```
+
+Pre-registered and DCR credentials belong to the issuer that issued them. They are looked up by exact `issuer` and never reused for another authorization server, so store DCR results under `metadata.authorization_server` and pass them back as `:pre_registered_clients`. Pass `dynamic_client_registration: false` to never select DCR. `Registration.deprecated?/1` reports whether a selection uses a deprecated approach.
+
+Anubis follows `draft-ietf-oauth-client-id-metadata-document-03`, the latest CIMD draft; MCP `2026-07-28` cites `-00`.
+
+`ClientMetadata.document/2` builds the document to serve at the CIMD URL. The URL must be `https` with a path other than `/`, and the document's `client_id` must equal it exactly. A query is accepted, but the draft says a client ID SHOULD NOT have one. `client_name` and `redirect_uris` are required, and shared-secret authentication is rejected. The document declares its authentication methods in `token_endpoint_auth_methods_supported` (default `["none"]`), as the draft recommends; a document without it, or without the NOT RECOMMENDED singular `token_endpoint_auth_method`, means `none`. Declaring `private_key_jwt` requires `jwks` or `jwks_uri`. Redirect URIs must be `https` or loopback `http`, as MCP requires; private-use schemes such as `com.example.app:/callback`, `javascript:`, `data:`, `file:` and other schemes are rejected. `logo_uri`, `client_uri`, `jwks_uri`, `policy_uri` and `tos_uri` must be `https`. `jwks` and `jwks_uri` are mutually exclusive, and an inline `jwks` may hold only public keys, since the document is public:
+
+```elixir
+{:ok, document} =
+  ClientMetadata.document("https://app.example.com/oauth/client.json", %{
+    client_name: "Example MCP Client",
+    redirect_uris: ["https://app.example.com/oauth/callback"]
+  })
+```
+
+For DCR, `ClientMetadata.registration_request/1` builds the RFC 7591 request body. It always includes `application_type`, which MCP requires: `"native"` when every redirect URI is loopback HTTP, `"web"` otherwise, unless you set it explicitly.
+
+To defend against mix-up attacks (RFC 9207), record `metadata.authorization_server` before redirecting, and compare it with the `iss` parameter of the authorization response before redeeming the code. If `metadata.authorization_response_iss_parameter_supported` is true, reject a response that has no `iss`.
+
+Consent UI, sending the registration request, PKCE, token storage and refresh remain the responsibility of the host application's OAuth client.
+
+## Authorization server helpers
+
+Anubis does not run an authorization server, but `Anubis.AuthorizationServer` offers opt-in helpers for a host application's own authorization server to accept Client ID Metadata Documents and pre-registered clients as MCP `2026-07-28` requires. Nothing starts unless you call it or add it to your supervision tree. Consent, authorization codes, PKCE verification, tokens and the HTTP endpoints stay with the host.
+
+### Advertising support
+
+`Anubis.AuthorizationServer.Metadata.build/1` builds RFC 8414 metadata. It sets `client_id_metadata_document_supported: true` and `code_challenge_methods_supported: ["S256"]`, and refuses a list without `S256`, since MCP clients refuse such servers. It also sets `authorization_response_iss_parameter_supported: true`, so your authorization responses, including error responses, must carry `iss` (RFC 9207). CIMD draft `-03` makes `iss` mandatory for servers that accept CIMD, so the builder refuses `false` while `client_id_metadata_document_supported` is `true`. `registration_endpoint` is omitted unless given, as Dynamic Client Registration is deprecated. Further fields go in `:extra`; a field that has an option, such as `registration_endpoint`, must be passed as that option so it is validated. `Anubis.AuthorizationServer.WellKnown` serves the document:
+
+```elixir
+# Phoenix router
+get "/.well-known/oauth-authorization-server", Anubis.AuthorizationServer.WellKnown,
+  issuer: "https://auth.example.com",
+  authorization_endpoint: "https://auth.example.com/authorize",
+  token_endpoint: "https://auth.example.com/token",
+  scopes_supported: ["mcp"]
+```
+
+### Resolving clients
+
+`Anubis.AuthorizationServer.Clients.resolve/3` resolves the `client_id` of an authorization or token request. It asks your `Anubis.AuthorizationServer.ClientStore` first, keyed by issuer and client ID, so pre-registered (and DCR) clients of one issuer are never used for another. A stored client without `token_endpoint_auth_method` authenticates with `client_secret_basic`, the RFC 7591 default, so store `"none"` for public clients. Otherwise an `https` client ID is fetched and validated as a Client ID Metadata Document:
+
+```elixir
+alias Anubis.AuthorizationServer
+alias Anubis.AuthorizationServer.{Client, Clients}
+
+# In your supervision tree
+{Anubis.AuthorizationServer.Cache.ETS, name: MyApp.ClientMetadataCache}
+
+# In the authorization endpoint
+with {:ok, client} <-
+       Clients.resolve("https://auth.example.com", params["client_id"],
+         client_store: {MyApp.ClientStore, []},
+         client_id_metadata_document: [
+           cache: {AuthorizationServer.Cache.ETS, MyApp.ClientMetadataCache},
+           trust_policy: &MyApp.ClientTrust.check/1
+         ]
+       ),
+     :ok <- Client.validate_redirect_uri(client, params["redirect_uri"]) do
+  render_consent(conn, client)
+else
+  # Never redirect to the client here: show the error to the user.
+  {:error, error} -> render_error(conn, error)
+end
+```
+
+A document is accepted when:
+
+- the client ID is an `https` URL with a path other than `/`, without fragment, user information or dot segments, and is neither the server's own issuer nor one of the other server identifiers passed as `:server_identifiers`, such as your MCP resource URIs;
+- the trust policy does not reject it. `trust_policy` returns `:trusted`, `:unverified` or `{:reject, reason}` before anything is fetched; the result is kept in `client.trust`;
+- it is fetched with `Anubis.AuthorizationServer.SafeFetch`: `https` only, never from a special-use (private, loopback, link-local and so on) address after DNS resolution, connecting to the vetted address so DNS rebinding cannot change it, without following redirects, and within 5 KiB and 5 seconds by default;
+- the response is `200` with a JSON content type, and its `client_id` equals the URL exactly, without normalization;
+- it has `client_name` and `redirect_uris`; redirect URIs are `https` or loopback `http`; it has no `client_secret` or shared-secret authentication method, and no private keys;
+- `grant_types` and `response_types` still contain something once filtered to what the server supports, and one of the client's `token_endpoint_auth_methods_supported` is supported. The singular `token_endpoint_auth_method` is read only when the list is absent, and must be in the list when both are present; with neither, the method is `none`, never the RFC 7591 default `client_secret_basic`.
+
+Every failure is an `Anubis.MCP.Error` with `data.oauth_error` (`"invalid_client"`, or `"invalid_request"` for a redirect URI mismatch) and `data.transient`. `AuthorizationServer.error_response/1` maps it to a token endpoint response, with `503` for transient failures. A `:client_id_mismatch` means the document no longer describes this client: revoke its refresh tokens.
+
+Valid documents are cached according to `Cache-Control` (`max-age`, `s-maxage`, `no-store`, `no-cache` and `Age`), with a 5-minute default and a 24-hour maximum. Errors and invalid documents are never cached. When a re-fetch fails transiently, the stale client is served for up to an hour (`:max_stale`); a terminal failure removes it, and so does a refreshed document that must not be cached. A cached document is validated again on every call, under that call's options, so issuers that support different methods or grant types can share a cache. `Anubis.AuthorizationServer.Cache.ETS` is bounded and single-node; implement `Anubis.AuthorizationServer.Cache` to share a cache between nodes.
+
+`Client.validate_redirect_uri/3` requires an exact string match, except that a loopback `http` redirect URI may use any port (RFC 8252). The consent screen must show the redirect URI's hostname (`Client.redirect_uri_host/1`), and should show the client ID's (`Client.client_id_host/1`), not just the self-declared `client_name`. Warn the user when `client.localhost_only?` is true: any program on their machine could receive the authorization code. Scope consent to at least the pair of client ID and `resource`.
+
+To fetch other URLs from a document, such as `jwks_uri` or `logo_uri`, use `SafeFetch.get/2` too: the same SSRF rules apply.

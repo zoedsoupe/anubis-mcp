@@ -45,6 +45,7 @@ defmodule Anubis.MixProject do
   defp deps do
     [
       {:finch, "~> 0.24"},
+      {:mint, "~> 1.8"},
       {:peri, "~> 0.12.1"},
       {:telemetry, "~> 1.4"},
       {:bypass, "~> 2.1", only: :test},

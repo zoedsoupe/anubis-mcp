@@ -12,7 +12,7 @@ defmodule Anubis.Server.ComponentFieldMacroTest do
 
   describe "field macro with nested do blocks" do
     test "generates correct JSON Schema with nested fields" do
-      json_schema = NestedFieldTool.input_schema()
+      json_schema = sort_required(NestedFieldTool.input_schema())
 
       assert json_schema == %{
                "$schema" => "https://json-schema.org/draft/2020-12/schema",
@@ -34,7 +34,7 @@ defmodule Anubis.Server.ComponentFieldMacroTest do
                        "format" => "postal-code"
                      }
                    },
-                   "required" => ["street", "city"]
+                   "required" => ["city", "street"]
                  },
                  "contact" => %{
                    "type" => "object",
@@ -495,4 +495,15 @@ defmodule Anubis.Server.ComponentFieldMacroTest do
       assert is_map(legacy_schema["properties"])
     end
   end
+
+  # JSON Schema "required" is a set. Peri lists it in map iteration order, which for
+  # atom keys follows atom creation order (OTP 26+), so it varies with load order.
+  defp sort_required(%{} = schema) do
+    Map.new(schema, fn
+      {"required", fields} when is_list(fields) -> {"required", Enum.sort(fields)}
+      {key, value} -> {key, sort_required(value)}
+    end)
+  end
+
+  defp sort_required(value), do: value
 end
