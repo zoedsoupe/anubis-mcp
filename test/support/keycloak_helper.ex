@@ -22,7 +22,10 @@ defmodule KeycloakHelper do
   @user "alice"
   @password "alice"
 
-  def base_url, do: System.get_env("KEYCLOAK_URL", "http://localhost:8180")
+  @doc "`KEYCLOAK_URL`, or `localhost` on `KEYCLOAK_PORT` (default 8180), the port `start.sh` publishes."
+  def base_url do
+    System.get_env("KEYCLOAK_URL") || "http://localhost:#{System.get_env("KEYCLOAK_PORT", "8180")}"
+  end
 
   def cert_dir, do: Mix.Project.build_path() |> Path.dirname() |> Path.join("keycloak")
 

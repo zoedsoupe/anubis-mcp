@@ -31,7 +31,8 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
 
   `jwks` and `jwks_uri` are mutually exclusive. An inline `jwks` must be a JWK Set
   of public keys only: symmetric (`oct`) keys and keys carrying private members
-  such as `d` are rejected, so a document never publishes signing secrets.
+  such as `d` are rejected, so a document never publishes signing secrets. `RSA`,
+  `EC` and `OKP` keys must also carry their required public parameters.
 
   A document declares its token endpoint authentication methods in
   `token_endpoint_auth_methods_supported`, as the draft recommends. The singular
@@ -57,6 +58,9 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
   @url_fields ["client_uri", "logo_uri", "policy_uri", "tos_uri", "jwks_uri"]
   # Private or secret JWK members (RFC 7518 sections 6.2.2, 6.3.2 and 6.4.1; RFC 8037).
   @private_jwk_members ["d", "p", "q", "dp", "dq", "qi", "oth", "k"]
+  # Required public members by key type (RFC 7518 sections 6.2.1 and 6.3.1; RFC 8037
+  # section 2). All are base64url values except `crv`, which names a curve.
+  @public_jwk_members %{"EC" => ["crv", "x", "y"], "OKP" => ["crv", "x"], "RSA" => ["n", "e"]}
 
   @rfc7591_defaults %{"grant_types" => ["authorization_code"], "response_types" => ["code"]}
   @document_defaults Map.put(@rfc7591_defaults, "token_endpoint_auth_methods_supported", ["none"])
@@ -103,12 +107,21 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
   the method is `"none"`, as the draft requires; the RFC 7591 default
   (`client_secret_basic`) does not apply. A document that declares
   `private_key_jwt` must carry `jwks` or `jwks_uri`.
+
+  Field names may be atoms or strings. A document that has the same field under
+  both, such as `:jwks` and `"jwks"`, is rejected with `field: "document"`,
+  because only one of the two values would be checked.
   """
   @spec validate_document(map(), String.t()) :: :ok | {:error, Error.t()}
   def validate_document(document, url) when is_map(document) do
-    document = Map.merge(@rfc7591_defaults, document)
+    # Checks look fields up by string name, so an atom-keyed `:client_secret` or
+    # `:jwks` must not slip past them.
+    fields = stringify(document)
+    unambiguous? = map_size(fields) == map_size(document)
+    document = Map.merge(@rfc7591_defaults, fields)
 
-    with :ok <- validate_client_id(url),
+    with :ok <- check(unambiguous?, "document"),
+         :ok <- validate_client_id(url),
          :ok <- check(document["client_id"] == url, "client_id"),
          :ok <- validate_common(document),
          :ok <- validate_no_shared_secret(document) do
@@ -149,6 +162,10 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
   `application_type`, because OpenID Connect servers default it to `"web"`,
   which can reject native-style redirect URIs. When it is not given, it is
   `"native"` if every redirect URI uses loopback HTTP, and `"web"` otherwise.
+
+  `token_endpoint_auth_method` defaults to `"none"`. With `"private_key_jwt"`,
+  the request must carry `jwks` or `jwks_uri`, or the server has no key to
+  verify the client's assertions with.
   """
   @spec registration_request(fields()) :: {:ok, map()} | {:error, Error.t()}
   def registration_request(fields) when is_map(fields) do
@@ -156,7 +173,8 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
 
     with :ok <- check(not Map.has_key?(request, "client_id"), "client_id"),
          :ok <- validate_common(request),
-         :ok <- check(non_empty_string?(request["token_endpoint_auth_method"]), "token_endpoint_auth_method") do
+         :ok <- check(non_empty_string?(request["token_endpoint_auth_method"]), "token_endpoint_auth_method"),
+         :ok <- check(request["token_endpoint_auth_method"] != "private_key_jwt" or has_keys?(request), "jwks") do
       request = Map.put_new_lazy(request, "application_type", fn -> application_type(request["redirect_uris"]) end)
       with :ok <- check(request["application_type"] in @application_types, "application_type"), do: {:ok, request}
     end
@@ -211,10 +229,22 @@ defmodule Anubis.Client.Authorization.ClientMetadata do
 
   defp public_jwk?(key) when is_map(key) do
     key = stringify(key)
-    non_empty_string?(key["kty"]) and key["kty"] != "oct" and not Enum.any?(@private_jwk_members, &Map.has_key?(key, &1))
+
+    non_empty_string?(key["kty"]) and key["kty"] != "oct" and
+      not Enum.any?(@private_jwk_members, &Map.has_key?(key, &1)) and
+      Enum.all?(Map.get(@public_jwk_members, key["kty"], []), &public_jwk_member?(&1, key[&1]))
   end
 
   defp public_jwk?(_key), do: false
+
+  # Key types not listed in @public_jwk_members are only checked for private members.
+  defp public_jwk_member?("crv", value), do: non_empty_string?(value)
+
+  defp public_jwk_member?(_member, value) when is_binary(value) do
+    match?({:ok, <<_, _::binary>>}, Base.url_decode64(value, padding: false))
+  end
+
+  defp public_jwk_member?(_member, _value), do: false
 
   # Authorization servers may display or fetch these, so they must be plain https URLs.
   defp validate_url_fields(document) do

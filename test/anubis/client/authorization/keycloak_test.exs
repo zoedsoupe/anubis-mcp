@@ -76,6 +76,16 @@ defmodule Anubis.Client.Authorization.KeycloakTest do
     {:ok, document} =
       ClientMetadata.document(document_url, %{client_name: "Anubis test client", redirect_uris: [redirect_uri]})
 
+    # Registered before anything is provisioned, so a failure part-way through
+    # setup_realm!/3 does not leave a half-configured realm in the container.
+    on_exit(fn ->
+      try do
+        KeycloakHelper.delete_realm(realm)
+      after
+        :persistent_term.erase(Resource)
+      end
+    end)
+
     :persistent_term.put(Resource, %{
       issuer: issuer,
       mcp_url: mcp_url,
@@ -85,11 +95,6 @@ defmodule Anubis.Client.Authorization.KeycloakTest do
     })
 
     KeycloakHelper.setup_realm!(realm, mcp_url, @document_host)
-
-    on_exit(fn ->
-      KeycloakHelper.delete_realm(realm)
-      :persistent_term.erase(Resource)
-    end)
 
     %{
       issuer: issuer,
@@ -129,18 +134,13 @@ defmodule Anubis.Client.Authorization.KeycloakTest do
   test "Keycloak and ClientMetadata both reject a document served from another URL", ctx do
     assert {:error, %{data: %{field: "client_id"}}} = ClientMetadata.validate_document(ctx.document, ctx.mismatched_url)
 
-    query =
-      URI.encode_query(%{
-        response_type: "code",
-        client_id: ctx.mismatched_url,
-        redirect_uri: ctx.redirect_uri,
-        code_challenge: String.duplicate("a", 43),
-        code_challenge_method: "S256"
-      })
+    # The two requests differ only in client_id, and the control reaches the login
+    # form, so the 400 can only come from the document's client_id mismatch.
+    assert {:ok, %{status: 200, body: login}} = authorization_request(ctx, ctx.document_url)
+    assert login =~ "kc-form-login"
 
-    {:ok, resp} = KeycloakHelper.request(:get, ctx.metadata.authorization_endpoint <> "?" <> query)
-    assert resp.status == 400
-    refute resp.body =~ "kc-form-login"
+    assert {:ok, %{status: 400, body: rejection}} = authorization_request(ctx, ctx.mismatched_url)
+    refute rejection =~ "kc-form-login"
   end
 
   test "registers dynamically and reuses the credentials for that issuer only", ctx do
@@ -166,6 +166,23 @@ defmodule Anubis.Client.Authorization.KeycloakTest do
     assert {:ok, {:dynamic_client_registration, _}} = Registration.select(ctx.metadata, elsewhere)
 
     assert authorize!(ctx, client_id)["azp"] == client_id
+  end
+
+  # The request KeycloakHelper.authorize/4 opens the flow with, without following it.
+  defp authorization_request(ctx, client_id) do
+    query =
+      URI.encode_query(%{
+        response_type: "code",
+        client_id: client_id,
+        redirect_uri: ctx.redirect_uri,
+        scope: "openid",
+        state: "state",
+        code_challenge: String.duplicate("a", 43),
+        code_challenge_method: "S256",
+        resource: ctx.mcp_url
+      })
+
+    KeycloakHelper.request(:get, ctx.metadata.authorization_endpoint <> "?" <> query)
   end
 
   # Runs the flow with `resource`, then checks the token the way an Anubis MCP server would.

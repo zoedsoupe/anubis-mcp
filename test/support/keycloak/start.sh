@@ -12,7 +12,8 @@
 #
 # Environment:
 #   KEYCLOAK_IMAGE  image to run (default quay.io/keycloak/keycloak:nightly)
-#   KEYCLOAK_PORT   host port (default 8180)
+#   KEYCLOAK_PORT   host port (default 8180); the tests read it too
+#   KEYCLOAK_URL    tests only: base URL of a Keycloak started some other way
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../../.." && pwd)

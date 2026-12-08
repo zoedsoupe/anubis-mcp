@@ -148,6 +148,37 @@ defmodule Anubis.Client.Authorization.ClientMetadataTest do
       end
     end
 
+    test "requires the public parameters of RSA, EC and OKP keys" do
+      {_, rsa} = {:rsa, 2048} |> JOSE.JWK.generate_key() |> JOSE.JWK.to_public() |> JOSE.JWK.to_map()
+      {_, ec} = {:ec, "P-256"} |> JOSE.JWK.generate_key() |> JOSE.JWK.to_public() |> JOSE.JWK.to_map()
+      {_, okp} = {:okp, :Ed25519} |> JOSE.JWK.generate_key() |> JOSE.JWK.to_public() |> JOSE.JWK.to_map()
+      fields = Map.put(@fields, :token_endpoint_auth_method, "private_key_jwt")
+
+      for key <- [
+            %{"kty" => "RSA"},
+            Map.delete(rsa, "n"),
+            Map.delete(rsa, "e"),
+            Map.delete(ec, "crv"),
+            Map.delete(ec, "y"),
+            Map.delete(okp, "x"),
+            %{rsa | "n" => ""},
+            %{rsa | "n" => "not base64url!"},
+            %{rsa | "e" => "AQAB=="},
+            %{rsa | "e" => 65_537},
+            %{ec | "crv" => ""}
+          ] do
+        fields = Map.put(fields, :jwks, %{"keys" => [key]})
+        assert {:error, %{data: %{field: "jwks"}}} = ClientMetadata.document(@url, fields), inspect(key)
+        assert {:error, %{data: %{field: "jwks"}}} = ClientMetadata.registration_request(fields), inspect(key)
+      end
+
+      assert {:ok, _} = ClientMetadata.document(@url, Map.put(fields, :jwks, %{"keys" => [rsa, ec, okp]}))
+
+      # Key types this module does not know are only checked for private members.
+      unknown = %{"kty" => "AKP", "alg" => "ML-DSA-44", "pub" => "AQAB"}
+      assert {:ok, _} = ClientMetadata.document(@url, Map.put(fields, :jwks, %{"keys" => [unknown]}))
+    end
+
     test "rejects jwks together with jwks_uri" do
       {_, public} = {:ec, "P-256"} |> JOSE.JWK.generate_key() |> JOSE.JWK.to_public() |> JOSE.JWK.to_map()
 
@@ -243,6 +274,46 @@ defmodule Anubis.Client.Authorization.ClientMetadataTest do
                ClientMetadata.validate_document(Map.put(document, "token_endpoint_auth_method", "private_key_jwt"), @url)
     end
 
+    test "checks atom-keyed fields like string-keyed ones" do
+      {_, private} = {:ec, "P-256"} |> JOSE.JWK.generate_key() |> JOSE.JWK.to_map()
+      document = %{"client_id" => @url, "client_name" => "Example", "redirect_uris" => ["https://app.example.com/cb"]}
+
+      assert :ok = ClientMetadata.validate_document(Map.new(document, fn {k, v} -> {String.to_atom(k), v} end), @url)
+
+      assert {:error, %{data: %{field: "client_secret"}}} =
+               ClientMetadata.validate_document(Map.put(document, :client_secret, "s3cret"), @url)
+
+      assert {:error, %{data: %{field: "token_endpoint_auth_method"}}} =
+               ClientMetadata.validate_document(
+                 Map.put(document, :token_endpoint_auth_method, "client_secret_post"),
+                 @url
+               )
+
+      assert {:error, %{data: %{field: "jwks"}}} =
+               ClientMetadata.validate_document(Map.put(document, :jwks, %{"keys" => [private]}), @url)
+
+      assert {:error, %{data: %{field: "jwks"}}} =
+               ClientMetadata.validate_document(Map.put(document, :jwks, %{keys: [private]}), @url)
+
+      assert {:error, %{data: %{field: "jwks_uri"}}} =
+               ClientMetadata.validate_document(Map.put(document, :jwks_uri, "http://app.example.com/jwks"), @url)
+    end
+
+    test "rejects a field given under both an atom and a string key" do
+      {_, private} = {:ec, "P-256"} |> JOSE.JWK.generate_key() |> JOSE.JWK.to_map()
+      {_, public} = {:ec, "P-256"} |> JOSE.JWK.generate_key() |> JOSE.JWK.to_public() |> JOSE.JWK.to_map()
+
+      document = %{
+        "client_id" => @url,
+        "client_name" => "Example",
+        "redirect_uris" => ["https://app.example.com/cb"],
+        "jwks" => %{"keys" => [public]},
+        jwks: %{"keys" => [private]}
+      }
+
+      assert {:error, %{data: %{field: "document"}}} = ClientMetadata.validate_document(document, @url)
+    end
+
     test "rejects non-map documents" do
       assert {:error, %{data: %{field: "document"}}} = ClientMetadata.validate_document("{}", @url)
     end
@@ -274,6 +345,14 @@ defmodule Anubis.Client.Authorization.ClientMetadataTest do
     test "does not accept a client_id" do
       assert {:error, %{data: %{field: "client_id"}}} =
                ClientMetadata.registration_request(Map.put(@fields, :client_id, @url))
+    end
+
+    test "requires jwks or jwks_uri for private_key_jwt" do
+      fields = Map.put(@fields, :token_endpoint_auth_method, "private_key_jwt")
+      assert {:error, %{data: %{field: "jwks"}}} = ClientMetadata.registration_request(fields)
+
+      assert {:ok, %{"token_endpoint_auth_method" => "private_key_jwt"}} =
+               ClientMetadata.registration_request(Map.put(fields, :jwks_uri, "https://app.example.com/jwks"))
     end
   end
 end
