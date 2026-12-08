@@ -208,8 +208,11 @@ defmodule Anubis.AuthorizationServer.ClientIdMetadataDocument do
   end
 
   # The entry was within its discard time when it was read, but the fetch took time since.
-  defp serve_stale({:stale, %{discard_at: discard_at} = entry}, client_id, trust, opts, error) do
-    with true <- discard_at > now(),
+  # This call's `:max_stale` applies too: the entry may have been stored under a longer one.
+  defp serve_stale({:stale, entry}, client_id, trust, opts, error) do
+    max_stale = Keyword.get(opts, :max_stale, @default_max_stale)
+
+    with true <- min(entry.discard_at, entry.expires_at + max_stale) > now(),
          {:ok, client} <- serve(entry, client_id, trust, opts) do
       {:ok, client}
     else

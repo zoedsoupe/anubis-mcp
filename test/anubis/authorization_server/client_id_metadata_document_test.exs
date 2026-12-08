@@ -410,6 +410,21 @@ defmodule Anubis.AuthorizationServer.ClientIdMetadataDocumentTest do
                CIMD.resolve(@url, fetch: transient, cache: {LaxCache, %{discarded | discard_at: now + 60}})
     end
 
+    test "applies each call's max_stale to an entry stored under a longer one" do
+      cache = {Cache.ETS, table} = start_cache()
+      {:ok, client} = CIMD.validate(document(), @url)
+      now = System.system_time(:second)
+      Cache.ETS.put(table, @url, %{client: client, expires_at: now - 10, discard_at: now + 3_600})
+      transient = fn _, _ -> {:ok, response("", [], 503)} end
+
+      for max_stale <- [0, 5] do
+        assert {:error, %Error{reason: :client_metadata_http_error, data: %{transient: true}}} =
+                 CIMD.resolve(@url, fetch: transient, cache: cache, max_stale: max_stale)
+      end
+
+      assert {:ok, %Client{}} = CIMD.resolve(@url, fetch: transient, cache: cache, max_stale: 60)
+    end
+
     test "serves a stale client on transient failures, and drops it on terminal ones" do
       cache = {Cache.ETS, table} = start_cache()
       {:ok, client} = CIMD.validate(document(), @url)
