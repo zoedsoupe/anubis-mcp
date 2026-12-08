@@ -40,6 +40,7 @@ defmodule Anubis.AuthorizationServer.SafeFetch do
 
   alias Anubis.AuthorizationServer.SpecialUseAddress
   alias Anubis.MCP.Error
+  alias Mint.HTTP1
 
   @type response :: %{status: pos_integer(), headers: [{String.t(), String.t()}], body: binary()}
 
@@ -122,7 +123,7 @@ defmodule Anubis.AuthorizationServer.SafeFetch do
         try do
           send_request(conn, uri, deadline, opts)
         after
-          Mint.HTTP.close(conn)
+          HTTP1.close(conn)
         end
 
       {:error, reason} ->
@@ -135,12 +136,9 @@ defmodule Anubis.AuthorizationServer.SafeFetch do
   defp connect(uri, [address | rest], deadline, opts) do
     transport_opts = Keyword.merge([timeout: remaining(deadline)], Keyword.get(opts, :transport_opts, []))
 
-    case Mint.HTTP.connect(:https, address, uri.port,
-           hostname: uri.host,
-           mode: :passive,
-           protocols: [:http1],
-           transport_opts: transport_opts
-         ) do
+    # Mint.HTTP1 directly, not Mint.HTTP with `protocols: [:http1]`: same connection,
+    # and Dialyzer on OTP 27 rejects the opaque connection passed to Mint.HTTP.
+    case HTTP1.connect(:https, address, uri.port, hostname: uri.host, mode: :passive, transport_opts: transport_opts) do
       {:ok, conn} -> {:ok, conn}
       {:error, reason} when rest == [] -> {:error, reason}
       {:error, _reason} -> connect(uri, rest, deadline, opts)
@@ -155,7 +153,7 @@ defmodule Anubis.AuthorizationServer.SafeFetch do
       {"user-agent", "anubis-mcp"}
     ]
 
-    case Mint.HTTP.request(conn, "GET", path, headers, nil) do
+    case HTTP1.request(conn, "GET", path, headers, nil) do
       {:ok, conn, ref} ->
         receive_response(conn, ref, %{status: nil, headers: [], body: [], size: 0}, deadline, opts)
 
@@ -170,7 +168,7 @@ defmodule Anubis.AuthorizationServer.SafeFetch do
         error(:fetch_timeout, true)
 
       timeout ->
-        case Mint.HTTP.recv(conn, 0, timeout) do
+        case HTTP1.recv(conn, 0, timeout) do
           {:ok, conn, responses} -> handle_responses(responses, conn, ref, acc, deadline, opts)
           {:error, _conn, %Mint.TransportError{reason: :timeout}, _} -> error(:fetch_timeout, true)
           {:error, _conn, reason, _responses} -> error(:fetch_failed, true, %{original_reason: reason})
