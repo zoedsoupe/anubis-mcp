@@ -894,6 +894,54 @@ defmodule Anubis.Transport.StreamableHTTPTest do
 
       StubClient.clear_messages()
     end
+
+    test "deletes the session when its supervisor shuts it down", %{bypass: bypass} do
+      {:ok, stub_client} = StubClient.start_link()
+      session_id = "test-session-supervisor-shutdown"
+      expect_session(bypass, session_id)
+
+      transport =
+        start_supervised!(
+          {StreamableHTTP,
+           client: stub_client,
+           base_url: "http://localhost:#{bypass.port}",
+           mcp_path: "/mcp",
+           transport_opts: @test_http_opts}
+        )
+
+      {:ok, ping} = Message.encode_request(%{"method" => "ping", "params" => %{}}, "1")
+      assert :ok = StreamableHTTP.send_message(transport, ping, timeout: 5000)
+
+      ref = Process.monitor(transport)
+      assert :ok = stop_supervised(StreamableHTTP)
+      assert_receive {:DOWN, ^ref, :process, ^transport, :shutdown}
+      assert_receive {:session_deleted, [^session_id]}, 1_000
+
+      StubClient.clear_messages()
+    end
+
+    test "deletes the session once when closed with shutdown/1", %{bypass: bypass} do
+      {:ok, stub_client} = StubClient.start_link()
+      session_id = "test-session-close"
+      expect_session(bypass, session_id)
+
+      {:ok, transport} =
+        StreamableHTTP.start_link(
+          client: stub_client,
+          base_url: "http://localhost:#{bypass.port}",
+          mcp_path: "/mcp",
+          transport_opts: @test_http_opts
+        )
+
+      {:ok, ping} = Message.encode_request(%{"method" => "ping", "params" => %{}}, "1")
+      assert :ok = StreamableHTTP.send_message(transport, ping, timeout: 5000)
+
+      shutdown_transport(transport)
+
+      assert_receive {:session_deleted, [^session_id]}, 1_000
+
+      StubClient.clear_messages()
+    end
   end
 
   describe "stateless request path" do
@@ -1063,6 +1111,24 @@ defmodule Anubis.Transport.StreamableHTTPTest do
     if sse_ref do
       assert_receive {:DOWN, ^sse_ref, :process, ^sse_task, _reason}, 1_000
     end
+  end
+
+  # One POST that opens `session_id`, and exactly one DELETE that ends it,
+  # reported to the test process as {:session_deleted, session_id_headers}.
+  defp expect_session(bypass, session_id) do
+    test_pid = self()
+
+    Bypass.expect_once(bypass, "POST", "/mcp", fn conn ->
+      conn
+      |> Plug.Conn.put_resp_header("content-type", "application/json")
+      |> Plug.Conn.put_resp_header("mcp-session-id", session_id)
+      |> Plug.Conn.resp(200, ~s|{"jsonrpc":"2.0","id":"1","result":{}}|)
+    end)
+
+    Bypass.expect_once(bypass, "DELETE", "/mcp", fn conn ->
+      send(test_pid, {:session_deleted, Plug.Conn.get_req_header(conn, "mcp-session-id")})
+      Plug.Conn.resp(conn, 200, "")
+    end)
   end
 
   # Asserts the Accept header advertises both MCP media types, regardless of
