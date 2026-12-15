@@ -194,6 +194,10 @@ defmodule Anubis.Transport.StreamableHTTP do
 
   @impl GenServer
   def init(opts) do
+    # Without this a supervisor shutdown kills us before terminate/2 can
+    # end the session on the server.
+    Process.flag(:trap_exit, true)
+
     state = %{
       client: opts.client,
       mcp_url: URI.append_path(opts.base_url, opts.mcp_path),
@@ -256,9 +260,6 @@ defmodule Anubis.Transport.StreamableHTTP do
 
   @impl GenServer
   def handle_cast(:close_connection, state) do
-    if state.session_id, do: delete_session(state)
-    if state.sse_task, do: Process.exit(state.sse_task, :kill)
-
     {:stop, :normal, state}
   end
 
