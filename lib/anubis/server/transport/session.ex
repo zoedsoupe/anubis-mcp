@@ -28,6 +28,7 @@ defmodule Anubis.Server.Transport.Session do
   session. Keys are transport-specific; the ones consumed by
   `Anubis.Server.Session` are:
 
+    * `:response_stream` — temporary process alias for session POST progress
     * `:assigns` — map merged into the frame assigns
     * `:req_headers` — HTTP request headers, exposed on the context
     * `:remote_ip` — client IP, exposed on the context

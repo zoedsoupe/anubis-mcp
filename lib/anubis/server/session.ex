@@ -66,6 +66,7 @@ defmodule Anubis.Server.Session do
           task_store: Tasks.store() | nil,
           tasks: %{String.t() => Tasks.task_runtime()},
           task_refs: %{reference() => String.t()},
+          concurrent: %{reference() => Scheduler.in_flight()},
           in_flight: Scheduler.in_flight() | nil,
           request_queue: :queue.queue(Scheduler.queued_request()),
           deferred_callbacks: :queue.queue(Scheduler.deferred_callback()),
@@ -186,6 +187,7 @@ defmodule Anubis.Server.Session do
       session_store: Map.get_lazy(opts, :session_store, fn -> Anubis.resolve_session_store([]) end),
       tasks: %{},
       task_refs: %{},
+      concurrent: %{},
       in_flight: nil,
       request_queue: :queue.new(),
       deferred_callbacks: :queue.new(),
@@ -221,13 +223,26 @@ defmodule Anubis.Server.Session do
 
   @impl GenServer
   def handle_call({:mcp_request, decoded, transport_context}, from, state) when is_map(decoded) do
-    state = merge_transport_assigns(state, transport_context)
-    state = reset_session_expiry(state)
+    original = reset_session_expiry(state)
+    state = merge_transport_assigns(original, transport_context)
     state = put_request_meta(state, decoded)
 
     with {:ok, decoded, transport_context} <- admit_request(decoded, transport_context, state),
          {:ok, state} <- maybe_init_for_request(transport_context, state) do
-      handle_single_request(decoded, transport_context, from, state)
+      concurrent? = concurrent_tool?(decoded, transport_context, state)
+
+      cond do
+        Message.is_request(decoded) and Scheduler.conflict?(decoded, state, concurrent?) ->
+          error = Error.protocol(:invalid_request, %{message: "Request ID or progress token already in use"})
+          {:reply, {:ok, encode_reply(Error.build_json_rpc(error, decoded["id"]))}, original}
+
+        concurrent? ->
+          frame = prepare_frame(state, transport_context)
+          Scheduler.dispatch_concurrent(decoded, transport_context, from, original, frame)
+
+        true ->
+          handle_single_request(decoded, transport_context, from, state)
+      end
     else
       {:error, %Error{} = error} ->
         {:reply, {:ok, encode_reply(Error.build_json_rpc(error, decoded["id"]))}, state}
@@ -517,6 +532,20 @@ defmodule Anubis.Server.Session do
     if logged?(level, log_threshold(state)), do: send_notification(method, params, state), else: {:noreply, state}
   end
 
+  def handle_info({:send_notification, "notifications/progress" = method, %{"progressToken" => token} = params}, state) do
+    case Scheduler.progress_stream(state, token) do
+      nil ->
+        send_notification(method, params, state)
+
+      stream ->
+        with {:ok, encoded} <- ServerRequests.encode_notification(method, params, state) do
+          send(stream, {:request_progress, stream, encoded})
+        end
+
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:send_notification, method, params}, state) do
     send_notification(method, params, state)
   end
@@ -586,6 +615,10 @@ defmodule Anubis.Server.Session do
     Scheduler.handle_completion(ref, callback_result, state, scheduler_callbacks())
   end
 
+  def handle_info({ref, result}, %{concurrent: running} = state) when is_map_key(running, ref) do
+    Scheduler.finish_concurrent(ref, {:ok, result}, state)
+  end
+
   def handle_info({ref, callback_result}, state) when is_reference(ref) do
     case Tasks.task_id_for_ref(state, ref) do
       nil ->
@@ -605,6 +638,9 @@ defmodule Anubis.Server.Session do
     cond do
       task_id = Tasks.task_id_for_ref(state, ref) ->
         Tasks.handle_worker_down(task_id, reason, state)
+
+      Map.has_key?(state.concurrent, ref) ->
+        Scheduler.finish_concurrent(ref, {:error, reason}, state)
 
       state.in_flight && state.in_flight.ref == ref ->
         Scheduler.handle_down(reason, state, scheduler_callbacks())
@@ -696,6 +732,14 @@ defmodule Anubis.Server.Session do
   defguardp is_server_initialized(decoded, state)
             when Message.is_initialize_lifecycle(decoded) or
                    state.initialized == true
+
+  defp concurrent_tool?(%{"method" => "tools/call", "params" => %{"name" => name}} = request, ctx, state)
+       when Message.is_request(request) do
+    state.initialized and is_nil(Stateless.context(ctx)) and not Tasks.augmented_tools_call?(request) and
+      function_exported?(state.server_module, :concurrent_tools, 0) and name in state.server_module.concurrent_tools()
+  end
+
+  defp concurrent_tool?(_, _, _), do: false
 
   defp handle_single_request(decoded, transport_context, from, state) do
     cond do
