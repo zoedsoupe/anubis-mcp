@@ -21,6 +21,7 @@ defmodule Anubis.Server.Session.Tasks do
   @type task_waiter :: {from :: GenServer.from(), request_id :: String.t() | integer()}
 
   @type task_runtime :: %{
+          progress_token: term(),
           worker_ref: reference() | nil,
           worker_pid: pid() | nil,
           ttl_timer: reference() | nil,
@@ -419,6 +420,7 @@ defmodule Anubis.Server.Session.Tasks do
     ttl_timer = Process.send_after(self(), {:task_expired, task.id}, ttl)
 
     runtime = %{
+      progress_token: Frame.progress_token(frame),
       worker_ref: worker.ref,
       worker_pid: worker.pid,
       ttl_timer: ttl_timer,

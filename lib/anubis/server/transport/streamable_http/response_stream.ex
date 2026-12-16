@@ -1,7 +1,7 @@
 if Code.ensure_loaded?(Plug) do
   defmodule Anubis.Server.Transport.StreamableHTTP.ResponseStream do
     @moduledoc """
-    Answers a stateless request whose handler may emit request-scoped
+    Answers a streaming POST request whose handler may emit request-scoped
     notifications while it runs, such as progress.
 
     `Anubis.Server.Transport.StreamableHTTP.StatelessBinding` registers the
@@ -20,7 +20,11 @@ if Code.ensure_loaded?(Plug) do
     else the session emits, such as a list change, belongs on a
     `subscriptions/listen` stream and is dropped here.
 
-    A client that disconnects cancels the request, as the specification
+    Session-based POSTs receive progress directly from the session and use
+    a local idle timer, leaving the GET stream registered independently.
+    Disconnecting detaches the POST. Only explicit cancellation stops the tool.
+
+    For stateless requests a client that disconnects cancels the request, as the specification
     requires of Streamable HTTP. A disconnect is only visible to a write, so a
     long request writes a keepalive comment every interval: the write that
     fails stops the dispatch, and the session, owned by the request, stops with
@@ -32,6 +36,7 @@ if Code.ensure_loaded?(Plug) do
 
     alias Anubis.MCP.Error
     alias Anubis.Server.Transport.Session
+    alias Anubis.Server.Transport.StreamableHTTP
     alias Anubis.SSE.Streaming
 
     @log_level_key "io.modelcontextprotocol/logLevel"
@@ -48,6 +53,7 @@ if Code.ensure_loaded?(Plug) do
     """
     @spec serve(Plug.Conn.t(), pid(), map(), map(), map(), (Plug.Conn.t(), term() -> Plug.Conn.t())) :: Plug.Conn.t()
     def serve(conn, session, message, context, opts, json_reply) do
+      interval = if context[:response_stream], do: StreamableHTTP.keepalive_interval(opts.transport), else: :infinity
       caller = self()
       reply_ref = make_ref()
 
@@ -56,6 +62,8 @@ if Code.ensure_loaded?(Plug) do
 
       await(%{
         conn: conn,
+        stream: context[:response_stream],
+        interval: interval,
         streaming?: false,
         dispatcher: dispatcher,
         monitor: monitor,
@@ -78,7 +86,7 @@ if Code.ensure_loaded?(Plug) do
         else: ["notifications/progress"]
     end
 
-    defp await(%{reply_ref: reply_ref, monitor: monitor} = state) do
+    defp await(%{reply_ref: reply_ref, monitor: monitor, stream: stream} = state) do
       receive do
         {^reply_ref, result} ->
           Process.demonitor(monitor, [:flush])
@@ -87,23 +95,28 @@ if Code.ensure_loaded?(Plug) do
         {:DOWN, ^monitor, :process, _pid, reason} ->
           finish(state, {:exit, reason})
 
-        {:sse_message, notification} ->
+        {:request_progress, ^stream, notification} when is_reference(stream) ->
           forward(state, notification)
 
-        {:sse_message, notification, {from, reply_ref}} ->
+        {:sse_message, notification} when is_nil(stream) ->
+          forward(state, notification)
+
+        {:sse_message, notification, {from, reply_ref}} when is_nil(stream) ->
           send(from, {reply_ref, :ok})
           forward(state, notification)
 
-        {:sse_message, notification, _event_id} ->
+        {:sse_message, notification, _event_id} when is_nil(stream) ->
           forward(state, notification)
 
         :sse_keepalive ->
-          state = open(state)
-          write(state, fn conn -> Plug.Conn.chunk(conn, ": keepalive\n\n") end)
-
-        _other ->
-          await(state)
+          keepalive(state)
+      after
+        state.interval -> keepalive(state)
       end
+    end
+
+    defp keepalive(state) do
+      write(open(state), fn conn -> Plug.Conn.chunk(conn, ": keepalive\n\n") end)
     end
 
     defp forward(state, notification) do

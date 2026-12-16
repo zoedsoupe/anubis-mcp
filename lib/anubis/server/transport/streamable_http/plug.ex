@@ -51,6 +51,7 @@ if Code.ensure_loaded?(Plug) do
     alias Anubis.Server.Supervisor, as: ServerSupervisor
     alias Anubis.Server.Transport.Session
     alias Anubis.Server.Transport.StreamableHTTP
+    alias Anubis.Server.Transport.StreamableHTTP.ResponseStream
     alias Anubis.Server.Transport.StreamableHTTP.StatelessBinding
     alias Anubis.SSE.Streaming
     alias Anubis.Telemetry
@@ -437,9 +438,33 @@ if Code.ensure_loaded?(Plug) do
     end
 
     defp handle_sse_request(conn, session_pid, message, session_id, context, opts) do
-      %{session_header: session_header} = opts
+      reply = fn conn, result -> sse_reply(conn, result, message, session_id, opts.session_header) end
 
-      case Session.dispatch_request(session_pid, message, context, timeout: opts.timeout) do
+      if message["method"] == "tools/call" do
+        conn = put_resp_header(conn, opts.session_header, session_id)
+        stream = :erlang.alias()
+
+        try do
+          ResponseStream.serve(conn, session_pid, message, Map.put(context, :response_stream, stream), opts, reply)
+        after
+          :erlang.unalias(stream)
+        end
+      else
+        reply.(conn, Session.dispatch_request(session_pid, message, context, timeout: opts.timeout))
+      end
+    catch
+      :exit, reason ->
+        Logging.transport_event("session_call_failed", %{reason: reason}, level: :error)
+
+        send_jsonrpc_error(
+          conn,
+          Error.protocol(:internal_error, %{message: "Server unavailable"}),
+          extract_request_id(message)
+        )
+    end
+
+    defp sse_reply(conn, result, message, session_id, session_header) do
+      case result do
         {:ok, response} when is_binary(response) ->
           stream_response_on_conn(conn, response, session_id, session_header)
 
@@ -452,15 +477,6 @@ if Code.ensure_loaded?(Plug) do
         {:error, error} ->
           handle_request_error(conn, error, message)
       end
-    catch
-      :exit, reason ->
-        Logging.transport_event("session_call_failed", %{reason: reason}, level: :error)
-
-        send_jsonrpc_error(
-          conn,
-          Error.protocol(:internal_error, %{message: "Server unavailable"}),
-          extract_request_id(message)
-        )
     end
 
     # Per MCP 2025-06-18 Streamable HTTP: a POST that opts into SSE response

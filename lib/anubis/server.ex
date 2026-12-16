@@ -378,7 +378,18 @@ defmodule Anubis.Server do
   """
   @callback serialize_assigns(assigns :: map()) :: map()
 
-  @optional_callbacks server_instructions: 1,
+  @doc """
+  Names of session tools safe to run alongside other requests. Defaults to none.
+
+  Each receives a snapshot of the session frame. Changes to the returned frame
+  are discarded. Only opt in handlers whose side effects are concurrency-safe.
+  At most 16 such calls run per session. Task-augmented and stateless calls
+  retain their own execution model.
+  """
+  @callback concurrent_tools() :: [String.t()]
+
+  @optional_callbacks concurrent_tools: 0,
+                      server_instructions: 1,
                       server_tools: 2,
                       handle_notification: 2,
                       handle_info: 2,
