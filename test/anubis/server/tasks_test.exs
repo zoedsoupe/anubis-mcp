@@ -77,6 +77,33 @@ defmodule Anubis.Server.TasksTest do
                Enum.find(StubTransport.get_messages(transport), &(&1["method"] == "notifications/progress"))
     end
 
+    test "a new background task cannot reuse a running serial call's token", %{session: session} do
+      args = %{"a" => 1, "b" => 2, "signal" => "alpha"}
+      meta = %{"progressToken" => 42}
+      params = %{"name" => "wait_signal_add", "arguments" => args, "_meta" => meta}
+      ctx = with_test_pid()
+      serial = Task.async(fn -> call_session(session, build_request("tools/call", params, "one"), ctx) end)
+      assert_receive {:tool_running, worker, :alpha}, 500
+      task = put_in(build_request_with_task("wait_signal_add", args, "two"), ["params", "_meta"], meta)
+      assert %{"error" => %{"code" => -32_600}} = call_session(session, task)
+      send(worker, {:proceed, :alpha})
+      assert %{"result" => _} = Task.await(serial)
+    end
+
+    test "reserves a background task's progress token until completion", %{session: session} do
+      meta = %{"progressToken" => "busy"}
+      args = %{"a" => 1, "b" => 2, "signal" => "alpha"}
+      task = put_in(build_request_with_task("wait_signal_add", args, "start"), ["params", "_meta"], meta)
+      task_id = call_session(session, task)["result"]["task"]["taskId"]
+      assert_receive {:tool_running, worker, :alpha}, 500
+
+      params = %{"name" => "no_tasks", "arguments" => %{}, "_meta" => meta}
+      assert %{"error" => %{"code" => -32_600}} = call_session(session, build_request("tools/call", params, "other"))
+      send(worker, {:proceed, :alpha})
+      SyncHelpers.await_state(session, fn state -> not Map.has_key?(state.tasks, task_id) end)
+      assert %{"result" => _} = call_session(session, build_request("tools/call", params, "later"))
+    end
+
     test "rejects forbidden tool with -32601", %{session: session} do
       decoded = call_session(session, build_request_with_task("no_tasks", %{}, "req-1"))
       assert decoded["error"]["code"] == -32_601

@@ -160,12 +160,13 @@ defmodule Anubis.Server.Session.Scheduler do
   end
 
   # Concurrent calls must remain unambiguous for cancellation and progress.
-  def conflict?(request, state, concurrent?) do
+  def conflict?(request, state, parallel?) do
     token = progress_token(request)
     matches = fn id, other -> id === request["id"] or (not is_nil(token) and token === other) end
 
-    Enum.any?(state.concurrent, fn {_, f} -> matches.(f.request_id, f.progress_token) end) or
-      (concurrent? and
+    (not is_nil(token) and Enum.any?(state.tasks, fn {_, task} -> task.progress_token === token end)) or
+      Enum.any?(state.concurrent, fn {_, f} -> matches.(f.request_id, f.progress_token) end) or
+      (parallel? and
          (Enum.any?(List.wrap(state.in_flight), &matches.(&1.request_id, &1.progress_token)) or
             Enum.any?(:queue.to_list(state.request_queue), fn {queued, _, _} ->
               matches.(queued["id"], progress_token(queued))

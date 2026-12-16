@@ -230,9 +230,10 @@ defmodule Anubis.Server.Session do
     with {:ok, decoded, transport_context} <- admit_request(decoded, transport_context, state),
          {:ok, state} <- maybe_init_for_request(transport_context, state) do
       concurrent? = concurrent_tool?(decoded, transport_context, state)
+      parallel? = concurrent? or Tasks.augmented_tools_call?(decoded)
 
       cond do
-        Message.is_request(decoded) and Scheduler.conflict?(decoded, state, concurrent?) ->
+        Message.is_request(decoded) and Scheduler.conflict?(decoded, state, parallel?) ->
           error = Error.protocol(:invalid_request, %{message: "Request ID or progress token already in use"})
           {:reply, {:ok, encode_reply(Error.build_json_rpc(error, decoded["id"]))}, original}
 
