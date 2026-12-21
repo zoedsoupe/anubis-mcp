@@ -65,7 +65,8 @@ defmodule Anubis.MixProject do
       contributors: ["zoedsoupe"],
       links: %{
         "GitHub" => @source_url,
-        "Docs" => "https://hexdocs.pm/anubis_mcp"
+        "Docs" => "https://hexdocs.pm/anubis_mcp",
+        "Sponsor" => "https://github.com/sponsors/zoedsoupe"
       },
       files: ~w[lib mix.exs README.md CHANGELOG.md LICENSE .formatter.exs]
     }

@@ -120,11 +120,21 @@ The name also carries personal significance - after my journey through the corpo
 
 ## Sponsors
 
-Thanks to our amazing sponsors for supporting this project!
+### Bronze Sponsors
 
 <p align="center">
   <a href="https://www.coderabbit.ai/?utm_source=oss&utm_medium=github&utm_campaign=zoedsoupe">
-    <img src="https://avatars.githubusercontent.com/u/132028505?s=200&v=4" alt="Coderabbit Sponsor Logo" height="80"/>
+    <img src="https://avatars.githubusercontent.com/u/132028505?s=200&v=4" alt="CodeRabbit" width="80" height="80" />
+    <br />
+    <sub><b>CodeRabbit</b></sub>
+  </a>
+</p>
+
+### Backers & Supporters
+
+<p align="center">
+  <a href="https://github.com/sponsors/zoedsoupe">
+    <img src="https://raw.githubusercontent.com/zoedsoupe/zoedsoupe/master/sponsorkit/sponsors.community.svg" alt="Sponsors" />
   </a>
 </p>
 
