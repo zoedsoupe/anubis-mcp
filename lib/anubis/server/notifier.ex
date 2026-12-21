@@ -110,6 +110,11 @@ defmodule Anubis.Server.Notifier do
   Sends a `sampling/createMessage` request.
 
   The response arrives at the server's `handle_sampling/3` callback.
+
+  `:tools` and `:tool_choice` are MCP 2025-11-25 additions. The client must
+  declare the `sampling.tools` capability, and the negotiated protocol version
+  must support tool-enabled sampling; otherwise the request is dropped and
+  `"failed_send_sampling_request"` is logged.
   """
   @spec sampling_request(frame(), list(map()), keyword()) :: :ok
   def sampling_request(frame, messages, opts \\ []) do
@@ -117,7 +122,9 @@ defmodule Anubis.Server.Notifier do
       "messages" => messages,
       "maxTokens" => Keyword.get(opts, :max_tokens),
       "modelPreferences" => Keyword.get(opts, :model_preferences),
-      "systemPrompt" => Keyword.get(opts, :system_prompt)
+      "systemPrompt" => Keyword.get(opts, :system_prompt),
+      "tools" => Keyword.get(opts, :tools),
+      "toolChoice" => Keyword.get(opts, :tool_choice)
     }
 
     params = params |> Enum.reject(fn {_key, value} -> is_nil(value) end) |> Map.new()

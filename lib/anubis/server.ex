@@ -334,6 +334,13 @@ defmodule Anubis.Server do
 
   @callback terminate(reason :: term, Frame.t()) :: term
 
+  @doc """
+  Invoked when a client responds to a `sampling/createMessage` request.
+
+  From MCP 2025-11-25 on, the result content may include `tool_use` blocks.
+  The server executes them and continues the conversation by sending a user
+  message that contains only matching `tool_result` blocks.
+  """
   @callback handle_sampling(
               response :: map(),
               request_id :: String.t(),
@@ -952,13 +959,68 @@ defmodule Anubis.Server do
 
   This is an asynchronous operation. The response will be delivered to your
   `handle_sampling/3` callback.
+
+  `:tools` and `:tool_choice` are MCP 2025-11-25 additions. The client must
+  declare the `sampling.tools` capability, and the negotiated protocol version
+  must support tool-enabled sampling; otherwise the request is dropped and
+  `"failed_send_sampling_request"` is logged.
+
+  A `:tool_choice` is a map such as `%{"mode" => "auto"}` where `mode` is one
+  of `"auto"`, `"required"`, or `"none"`.
   """
-  @spec send_sampling_request(list(map()), configuration) :: :ok
+  @typedoc """
+  A tool offered to the client's model during sampling (MCP 2025-11-25).
+
+  The map follows the protocol `Tool` shape and must include `"name"` and an
+  object `"inputSchema"`.
+  """
+  @type sampling_tool :: map()
+
+  @typedoc """
+  Controls how the client's model may use sampling tools (MCP 2025-11-25).
+
+  `"mode"` is one of `"auto"`, `"required"`, or `"none"`.
+  """
+  @type sampling_tool_choice :: %{optional(String.t()) => String.t()}
+
+  @typedoc """
+  A `tool_use` block in a sampling result (MCP 2025-11-25).
+  """
+  @type sampling_tool_use_content :: %{
+          required(String.t()) => term()
+        }
+
+  @typedoc """
+  A `tool_result` block in a sampling request message (MCP 2025-11-25).
+  """
+  @type sampling_tool_result_content :: %{
+          required(String.t()) => term()
+        }
+
+  @typedoc """
+  A sampling conversation message.
+
+  From MCP 2025-11-25 on, assistant messages may contain `tool_use` content
+  and must be followed by a user message containing only matching
+  `tool_result` content.
+  """
+  @type sampling_message :: map()
+
+  @typedoc """
+  A sampling result returned by the client to `handle_sampling/3`.
+
+  From MCP 2025-11-25 on, the content may contain `tool_use` blocks.
+  """
+  @type sampling_result :: map()
+
+  @spec send_sampling_request([sampling_message()], configuration) :: :ok
         when configuration:
                list(
                  {:model_preferences, map() | nil}
                  | {:system_prompt, String.t() | nil}
                  | {:max_tokens, non_neg_integer() | nil}
+                 | {:tools, [sampling_tool()] | nil}
+                 | {:tool_choice, sampling_tool_choice() | nil}
                  | {:timeout, non_neg_integer() | nil}
                )
   def send_sampling_request(messages, opts \\ []) when is_list(messages) do
@@ -966,11 +1028,15 @@ defmodule Anubis.Server do
 
     params =
       opts
-      |> Keyword.take([:model_preferences, :system_prompt, :max_tokens])
+      |> Keyword.take([:model_preferences, :system_prompt, :max_tokens, :tools, :tool_choice])
       |> Enum.reduce(params, fn
         {:model_preferences, prefs}, acc -> Map.put(acc, "modelPreferences", prefs)
         {:system_prompt, prompt}, acc -> Map.put(acc, "systemPrompt", prompt)
         {:max_tokens, max}, acc -> Map.put(acc, "maxTokens", max)
+        {:tools, nil}, acc -> acc
+        {:tools, tools}, acc -> Map.put(acc, "tools", tools)
+        {:tool_choice, nil}, acc -> acc
+        {:tool_choice, choice}, acc -> Map.put(acc, "toolChoice", choice)
       end)
 
     timeout = Keyword.get(opts, :timeout, 30_000)

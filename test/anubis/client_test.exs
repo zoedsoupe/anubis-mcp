@@ -6,6 +6,7 @@ defmodule Anubis.ClientTest do
   alias Anubis.MCP.ID
   alias Anubis.MCP.Message
   alias Anubis.MCP.Response
+  alias Anubis.Protocol.V2025_11_25
   alias Anubis.Test.SyncHelpers
 
   @moduletag capture_log: true
@@ -1490,6 +1491,7 @@ defmodule Anubis.ClientTest do
         "messages" => [
           %{"role" => "user", "content" => %{"type" => "text", "text" => "Hello"}}
         ],
+        "maxTokens" => 100,
         "modelPreferences" => %{}
       }
 
@@ -1531,7 +1533,7 @@ defmodule Anubis.ClientTest do
         end)
 
       request_id = "server_sampling_req_789"
-      params = %{"messages" => [], "modelPreferences" => %{}}
+      params = %{"messages" => [], "maxTokens" => 100, "modelPreferences" => %{}}
 
       FakeTransport.expect_send(FakeTransport, fn message ->
         send(test_pid, {:mcp_send, message})
@@ -1569,7 +1571,7 @@ defmodule Anubis.ClientTest do
         end)
 
       request_id = "server_sampling_req_999"
-      params = %{"messages" => [], "modelPreferences" => %{}}
+      params = %{"messages" => [], "maxTokens" => 100, "modelPreferences" => %{}}
 
       assert {:ok, encoded} =
                Message.encode_request(
@@ -1589,6 +1591,107 @@ defmodule Anubis.ClientTest do
       error = decoded["error"]
       assert error["message"] =~ "Sampling callback error"
       assert error["message"] =~ "Something went wrong!"
+    end
+
+    @tag protocol_version: "2025-11-25"
+    @tag client_capabilities: %{"sampling" => %{"tools" => %{}}}
+    test "handles tool-enabled sampling requests and returns tool_use content", %{client: client} do
+      test_pid = self()
+
+      :ok =
+        Anubis.Client.register_sampling_callback(client, fn params ->
+          send(test_pid, {:sampling_called, params})
+
+          {:ok,
+           %{
+             "role" => "assistant",
+             "content" => %{
+               "type" => "tool_use",
+               "id" => "call-1",
+               "name" => "weather",
+               "input" => %{"city" => "São Paulo"}
+             },
+             "model" => "test-model",
+             "stopReason" => "toolUse"
+           }}
+        end)
+
+      params = %{
+        "messages" => [
+          %{"role" => "user", "content" => %{"type" => "text", "text" => "Weather?"}}
+        ],
+        "maxTokens" => 100,
+        "tools" => [
+          %{
+            "name" => "weather",
+            "inputSchema" => %{"type" => "object"}
+          }
+        ],
+        "toolChoice" => %{"mode" => "required"}
+      }
+
+      request_id = "server_sampling_tools_req"
+
+      FakeTransport.expect_send(FakeTransport, fn message ->
+        send(test_pid, {:mcp_send, message})
+
+        decoded = JSON.decode!(message)
+        assert decoded["id"] == request_id
+        assert decoded["result"]["content"]["type"] == "tool_use"
+        assert decoded["result"]["stopReason"] == "toolUse"
+        :ok
+      end)
+
+      assert {:ok, encoded} =
+               Message.encode_request(
+                 %{"method" => "sampling/createMessage", "params" => params},
+                 request_id,
+                 Message.request_schema(V2025_11_25)
+               )
+
+      GenServer.cast(client, {:response, encoded})
+      assert_receive {:sampling_called, ^params}
+    end
+
+    @tag protocol_version: "2025-11-25"
+    @tag client_capabilities: %{"sampling" => %{}}
+    test "rejects tool-enabled sampling without declaring sampling.tools", %{client: client} do
+      test_pid = self()
+
+      :ok =
+        Anubis.Client.register_sampling_callback(client, fn _params ->
+          send(test_pid, :unexpected_sampling_callback)
+          {:error, "must not run"}
+        end)
+
+      params = %{
+        "messages" => [],
+        "maxTokens" => 100,
+        "toolChoice" => %{"mode" => "auto"}
+      }
+
+      request_id = "server_sampling_tools_unsupported"
+
+      FakeTransport.expect_send(FakeTransport, fn message ->
+        send(test_pid, {:mcp_send, message})
+
+        decoded = JSON.decode!(message)
+        assert decoded["id"] == request_id
+        assert decoded["error"]["code"] == -32_602
+        assert decoded["error"]["message"] =~ "sampling.tools"
+        :ok
+      end)
+
+      assert {:ok, encoded} =
+               Message.encode_request(
+                 %{"method" => "sampling/createMessage", "params" => params},
+                 request_id,
+                 Message.request_schema(V2025_11_25)
+               )
+
+      GenServer.cast(client, {:response, encoded})
+      assert_receive {:mcp_send, _}
+      refute_receive :unexpected_sampling_callback
     end
   end
 
@@ -2721,6 +2824,15 @@ defmodule Anubis.ClientTest do
 
     test "ignores empty opts for non-roots capabilities" do
       assert %{"sampling" => %{}} = Enum.reduce([{:sampling, []}], %{}, &Anubis.Client.parse_capability/2)
+    end
+
+    test "emits sampling tool and context capabilities" do
+      assert %{"sampling" => %{"tools" => %{}, "context" => %{}}} =
+               Enum.reduce(
+                 [{:sampling, tools?: true, context?: true}],
+                 %{},
+                 &Anubis.Client.parse_capability/2
+               )
     end
   end
 end

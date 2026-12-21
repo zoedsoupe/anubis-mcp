@@ -517,6 +517,10 @@ defmodule Anubis.Server.Session do
 
   defp url_elicitation_supported?(_state), do: false
 
+  defp sampling_tools_request?(params) do
+    Map.has_key?(params, "tools") or Map.has_key?(params, "toolChoice")
+  end
+
   defp scheduler_callbacks do
     %{frame: &prepare_frame/2, apply_deferred: &apply_deferred/2}
   end
@@ -573,7 +577,17 @@ defmodule Anubis.Server.Session do
   end
 
   def handle_info({:send_sampling_request, params, timeout}, state) do
-    ServerRequests.send_request(:sampling, params, timeout, state)
+    extra =
+      if sampling_tools_request?(params) do
+        %{
+          required_feature: :sampling_tools,
+          required_capability: %{"sampling" => %{"tools" => %{}}}
+        }
+      else
+        %{}
+      end
+
+    ServerRequests.send_request(:sampling, params, timeout, state, extra)
   end
 
   def handle_info({:sampling_request_timeout, request_id}, state) do

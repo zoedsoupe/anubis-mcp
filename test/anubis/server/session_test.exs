@@ -467,7 +467,7 @@ defmodule Anubis.Server.SessionTest do
   describe "sampling requests" do
     setup context do
       context
-      |> Map.put(:client_capabilities, %{"sampling" => %{}})
+      |> Map.put(:client_capabilities, context[:client_capabilities] || %{"sampling" => %{}})
       |> initialized_server()
     end
 
@@ -523,6 +523,103 @@ defmodule Anubis.Server.SessionTest do
       assert state.frame.assigns.last_sampling_request_id == request_id
     end
 
+    @tag protocol_version: "2025-11-25"
+    @tag client_capabilities: %{"sampling" => %{"tools" => %{}}}
+    test "server sends sampling tools and accepts a tool_use result", %{
+      server: session,
+      transport: transport
+    } do
+      :ok = StubTransport.set_test_pid(transport, self())
+
+      messages = [
+        %{"role" => "user", "content" => %{"type" => "text", "text" => "Weather?"}}
+      ]
+
+      tools = [
+        %{
+          "name" => "weather",
+          "inputSchema" => %{"type" => "object"}
+        }
+      ]
+
+      send(
+        session,
+        {:send_sampling_request,
+         %{
+           "messages" => messages,
+           "maxTokens" => 100,
+           "tools" => tools,
+           "toolChoice" => %{"mode" => "required"}
+         }, 30_000}
+      )
+
+      assert_receive {:send_message, request_data}
+      assert {:ok, [decoded]} = Message.decode(request_data)
+      assert decoded["params"]["tools"] == tools
+      assert decoded["params"]["toolChoice"] == %{"mode" => "required"}
+
+      result = %{
+        "role" => "assistant",
+        "content" => %{
+          "type" => "tool_use",
+          "id" => "call-1",
+          "name" => "weather",
+          "input" => %{}
+        },
+        "model" => "test-model",
+        "stopReason" => "toolUse"
+      }
+
+      :ok = GenServer.cast(session, {:mcp_response, %{"id" => decoded["id"], "result" => result}, %{}})
+
+      state = :sys.get_state(session)
+      assert state.frame.assigns.last_sampling_response == result
+    end
+
+    @tag protocol_version: "2025-06-18"
+    @tag client_capabilities: %{"sampling" => %{"tools" => %{}}}
+    test "server does not send sampling tools on older protocol versions", %{
+      server: session,
+      transport: transport
+    } do
+      :ok = StubTransport.set_test_pid(transport, self())
+
+      send(
+        session,
+        {:send_sampling_request,
+         %{
+           "messages" => [],
+           "maxTokens" => 100,
+           "toolChoice" => %{"mode" => "auto"}
+         }, 30_000}
+      )
+
+      refute_receive {:send_message, _}
+      assert :sys.get_state(session).server_requests == %{}
+    end
+
+    @tag protocol_version: "2025-11-25"
+    @tag client_capabilities: %{"sampling" => %{}}
+    test "server does not send sampling tools without the client capability", %{
+      server: session,
+      transport: transport
+    } do
+      :ok = StubTransport.set_test_pid(transport, self())
+
+      send(
+        session,
+        {:send_sampling_request,
+         %{
+           "messages" => [],
+           "maxTokens" => 100,
+           "tools" => []
+         }, 30_000}
+      )
+
+      refute_receive {:send_message, _}
+      assert :sys.get_state(session).server_requests == %{}
+    end
+
     test "server handles sampling request timeout", %{
       server: session,
       transport: transport
@@ -533,7 +630,7 @@ defmodule Anubis.Server.SessionTest do
         %{"role" => "user", "content" => %{"type" => "text", "text" => "Hello"}}
       ]
 
-      send(session, {:send_sampling_request, %{"messages" => messages}, 30_000})
+      send(session, {:send_sampling_request, %{"messages" => messages, "maxTokens" => 100}, 30_000})
 
       Process.sleep(10)
 
@@ -553,7 +650,7 @@ defmodule Anubis.Server.SessionTest do
         %{"role" => "user", "content" => %{"type" => "text", "text" => "Hello"}}
       ]
 
-      send(session, {:send_sampling_request, %{"messages" => messages}, 30_000})
+      send(session, {:send_sampling_request, %{"messages" => messages, "maxTokens" => 100}, 30_000})
 
       Process.sleep(10)
 

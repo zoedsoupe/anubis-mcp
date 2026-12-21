@@ -33,8 +33,9 @@ defmodule Anubis.Client do
   For convenience, use `parse_capability/2` to build from atoms:
 
       capabilities =
-        [:sampling, {:roots, list_changed?: true}]
+        [{:sampling, tools?: true}, {:roots, list_changed?: true}]
         |> Enum.reduce(%{}, &Anubis.Client.parse_capability/2)
+      # => %{"roots" => %{"listChanged" => true}, "sampling" => %{"tools" => %{}}}
 
   ## Transport Configuration
 
@@ -119,7 +120,7 @@ defmodule Anubis.Client do
   @type era :: :detecting | :connecting | :legacy | :stateless
 
   @type capability :: :roots | :sampling | :elicitation
-  @type capability_opts :: [list_changed?: boolean()]
+  @type capability_opts :: [list_changed?: boolean(), tools?: boolean(), context?: boolean()]
   @type capabilities_input :: [capability() | {capability(), capability_opts()} | map()]
 
   @typedoc """
@@ -200,6 +201,10 @@ defmodule Anubis.Client do
   - `:roots` - Capabilities related to the roots resource
     - `:listChanged` - Whether the client can handle listChanged notifications
   - `:sampling` - Capabilities related to sampling
+    - `:tools` - Whether the client supports the `tools` and `toolChoice`
+      parameters in sampling requests (2025-11-25)
+    - `:context` - Whether the client supports the soft-deprecated
+      `includeContext` values `"thisServer"` and `"allServers"`
   - `:elicitation` - Capabilities related to elicitation (server-initiated user input requests, 2025-06-18)
 
   MCP describes these client capabilities on its [specification](https://spec.modelcontextprotocol.io/specification/2025-06-18/client/)
@@ -208,7 +213,10 @@ defmodule Anubis.Client do
           optional(:roots | String.t()) => %{
             optional(:listChanged | String.t()) => boolean
           },
-          optional(:sampling | String.t()) => %{},
+          optional(:sampling | String.t()) => %{
+            optional(:tools | String.t()) => map(),
+            optional(:context | String.t()) => map()
+          },
           optional(:elicitation | String.t()) => %{}
         }
 
@@ -275,9 +283,13 @@ defmodule Anubis.Client do
   Useful for building capability maps from ergonomic shorthand:
 
       capabilities =
-        [:sampling, {:roots, list_changed?: true}]
+        [{:sampling, tools?: true}, {:roots, list_changed?: true}]
         |> Enum.reduce(%{}, &Anubis.Client.parse_capability/2)
-      # => %{"roots" => %{"listChanged" => true}, "sampling" => %{}}
+      # => %{"roots" => %{"listChanged" => true}, "sampling" => %{"tools" => %{}}}
+
+  `:tools?` is only valid for `:sampling`; it declares the client's support
+  for tool-enabled sampling requests. `:context?` declares support for the
+  soft-deprecated `includeContext` values `"thisServer"` and `"allServers"`.
 
   `:list_changed?` is only valid for `:roots`: it is the single client
   capability carrying a `listChanged` flag in the MCP schema. Passing it
@@ -296,6 +308,21 @@ defmodule Anubis.Client do
       end
 
     Map.put(capabilities, "roots", entry)
+  end
+
+  def parse_capability({:sampling, opts}, %{} = capabilities) do
+    if Keyword.has_key?(opts, :list_changed?) do
+      raise ArgumentError,
+            "list_changed? is only valid for :roots, the only client capability with a " <>
+              "listChanged flag in the MCP schema, got: :sampling"
+    end
+
+    entry =
+      %{}
+      |> then(fn entry -> if opts[:tools?], do: Map.put(entry, "tools", %{}), else: entry end)
+      |> then(fn entry -> if opts[:context?], do: Map.put(entry, "context", %{}), else: entry end)
+
+    Map.put(capabilities, "sampling", entry)
   end
 
   def parse_capability({capability, opts}, %{} = capabilities) when is_client_capability(capability) do
@@ -935,15 +962,27 @@ defmodule Anubis.Client do
   The callback function will be called when the server sends a `sampling/createMessage` request.
   The callback should implement user approval and return the LLM response.
 
+  Starting with MCP 2025-11-25, a request may also carry `"tools"` and
+  `"toolChoice"` parameters. Clients declaring `{:sampling, tools?: true}`
+  receive those requests; clients that did not declare `sampling.tools` get a
+  JSON-RPC `-32602` error instead of a callback invocation.
+
   ## Callback Function
 
   The callback receives the sampling parameters and must return:
   - `{:ok, response_map}` - Where response_map contains:
     - `"role"` - Usually "assistant"
-    - `"content"` - Message content (text, image, or audio)
+    - `"content"` - A content block or list of content blocks. In addition to
+      text, image, and audio blocks, a tool-enabled response may contain
+      `%{"type" => "tool_use", "id" => id, "name" => name, "input" => input}`
+      blocks.
     - `"model"` - The model that was used
-    - `"stopReason"` - Why generation stopped (e.g., "endTurn")
+    - `"stopReason"` - Why generation stopped (e.g., "endTurn" or "toolUse")
   - `{:error, reason}` - If the user rejects or an error occurs
+
+  When continuing a tool conversation, the server sends the assistant
+  `tool_use` blocks back in a user message containing only matching
+  `tool_result` blocks.
   """
   @spec register_sampling_callback(
           t,
