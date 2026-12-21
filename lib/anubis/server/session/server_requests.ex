@@ -31,6 +31,7 @@ defmodule Anubis.Server.Session.ServerRequests do
   def send_request(kind, params, timeout, state, extra \\ %{}) do
     config = config(kind)
     {capability, extra} = Map.pop(extra, :required_capability, config.capability)
+    {required_feature, extra} = Map.pop(extra, :required_feature)
     request_id = ID.generate_request_id()
     timer_ref = Process.send_after(self(), {config.timeout_message, request_id}, timeout)
 
@@ -41,7 +42,8 @@ defmodule Anubis.Server.Session.ServerRequests do
 
     state = put_in(state.server_requests[request_id], request_info)
 
-    with :ok <- validate_client_capability(state, capability),
+    with :ok <- validate_protocol_feature(state, required_feature),
+         :ok <- validate_client_capability(state, capability),
          {:ok, request_data} <- encode_request(config.method, params, request_id, state),
          :ok <- send_to_transport(state.transport, request_data, transport_opts(state)) do
       Logging.server_event(config.sent_event, %{request_id: request_id})
@@ -278,6 +280,21 @@ defmodule Anubis.Server.Session.ServerRequests do
 
   defp maybe_put_id(request_info, true, request_id), do: Map.put(request_info, :id, request_id)
   defp maybe_put_id(request_info, false, _request_id), do: request_info
+
+  defp validate_protocol_feature(_state, nil), do: :ok
+
+  defp validate_protocol_feature(state, feature) do
+    module = protocol_module(state)
+
+    if module.supports_feature?(feature) do
+      :ok
+    else
+      {:error,
+       Error.protocol(:invalid_params, %{
+         message: "Protocol version #{module.version()} does not support #{feature}"
+       })}
+    end
+  end
 
   # A capability is declared when its key is present. A non-empty requirement
   # additionally demands that each of its keys is declared, which is how
