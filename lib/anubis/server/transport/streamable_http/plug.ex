@@ -34,6 +34,19 @@ if Code.ensure_loaded?(Plug) do
       Tag subscribers by tenant, user, feature scope, etc. derived from the request.
       Defaults to `fn _conn -> %{} end`. Use a remote function capture
       (`&MyApp.sse_metadata/1`) so it survives compile-time plug option escaping.
+    - `:allowed_origins` - Origins allowed in the `Origin` request header. This
+      defaults to `[:loopback]`, accepting loopback origins (`localhost`,
+      `127.0.0.0/8` and `::1`) on any port. Pass a list of serialized origins,
+      for example
+      `["https://app.example.com", "https://admin.example.com:8443"]`, to
+      allow production browser clients. `:same_origin` is an explicit opt-in,
+      alone or alongside explicit origins, that compares `Origin` against the
+      request host, scheme and port. Only enable it when those values come from
+      a trusted source: proxies must not pass through untrusted forwarding
+      headers, and explicit allowlists are preferred. An absent `Origin` header
+      is allowed. A present invalid, `null`, or repeated header is rejected with
+      HTTP 403 before the request is dispatched. This validates origins only;
+      it does not add CORS response headers.
     """
 
     @behaviour Plug
@@ -61,6 +74,7 @@ if Code.ensure_loaded?(Plug) do
 
     @default_session_header "mcp-session-id"
     @default_timeout 30_000
+    @default_allowed_origins [:loopback]
 
     # Plug callbacks
 
@@ -76,12 +90,14 @@ if Code.ensure_loaded?(Plug) do
       session_header = Keyword.get(opts, :session_header, @default_session_header)
       request_timeout = Keyword.get(opts, :request_timeout, @default_timeout)
       subscriber_metadata = Keyword.get(opts, :subscriber_metadata, &__MODULE__.default_subscriber_metadata/1)
+      allowed_origins = opts |> Keyword.get(:allowed_origins, @default_allowed_origins) |> normalize_allowed_origins!()
 
       %{
         server: server,
         session_header: session_header,
         timeout: request_timeout,
-        subscriber_metadata: subscriber_metadata
+        subscriber_metadata: subscriber_metadata,
+        allowed_origins: allowed_origins
       }
     end
 
@@ -119,20 +135,32 @@ if Code.ensure_loaded?(Plug) do
     """
     @impl Plug
     def call(conn, opts) do
+      if origin_allowed?(conn, Map.get(opts, :allowed_origins, @default_allowed_origins)) do
+        dispatch_request(conn, opts)
+      else
+        reject_origin(conn)
+      end
+    end
+
+    defp dispatch_request(conn, opts) do
       opts = resolve_runtime_config(opts)
 
       if conn.request_path == "/.well-known/oauth-protected-resource" do
         handle_well_known(conn, opts)
       else
-        case authorize(conn, opts) do
-          {:ok, conn, claims} ->
-            opts
-            |> Map.put(:auth_claims, claims)
-            |> then(&handle_request(conn, &1))
+        authorize_and_handle_request(conn, opts)
+      end
+    end
 
-          {:halt, conn} ->
-            conn
-        end
+    defp authorize_and_handle_request(conn, opts) do
+      case authorize(conn, opts) do
+        {:ok, conn, claims} ->
+          opts
+          |> Map.put(:auth_claims, claims)
+          |> then(&handle_request(conn, &1))
+
+        {:halt, conn} ->
+          conn
       end
     end
 
@@ -625,6 +653,151 @@ if Code.ensure_loaded?(Plug) do
     end
 
     # Helper functions
+
+    defp normalize_allowed_origins!(origins) when is_list(origins) do
+      Enum.map(origins, &normalize_allowed_origin!/1)
+    end
+
+    defp normalize_allowed_origins!(origin) when is_binary(origin) or origin in [:same_origin, :loopback] do
+      [normalize_allowed_origin!(origin)]
+    end
+
+    defp normalize_allowed_origins!(origins) do
+      raise ArgumentError,
+            "invalid :allowed_origins #{inspect(origins)}; expected a list of origins or :same_origin/:loopback"
+    end
+
+    defp normalize_allowed_origin!(:same_origin), do: :same_origin
+    defp normalize_allowed_origin!(:loopback), do: :loopback
+
+    defp normalize_allowed_origin!(origin) when is_binary(origin) do
+      case parse_origin(origin) do
+        {:ok, parsed_origin} ->
+          parsed_origin
+
+        :error ->
+          raise ArgumentError,
+                "invalid :allowed_origins entry #{inspect(origin)}; expected a serialized HTTP origin"
+      end
+    end
+
+    defp normalize_allowed_origin!(origin) do
+      raise ArgumentError,
+            "invalid :allowed_origins entry #{inspect(origin)}; expected a serialized HTTP origin, :same_origin, or :loopback"
+    end
+
+    defp origin_allowed?(conn, allowed_origins) do
+      case get_req_header(conn, "origin") do
+        [] ->
+          true
+
+        [origin] ->
+          case parse_origin(origin) do
+            {:ok, parsed_origin} ->
+              Enum.any?(allowed_origins, &allowed_origin?(&1, parsed_origin, conn))
+
+            :error ->
+              false
+          end
+
+        _multiple ->
+          false
+      end
+    end
+
+    defp allowed_origin?(:same_origin, origin, conn), do: same_origin?(origin, conn)
+    defp allowed_origin?(:loopback, origin, _conn), do: loopback_origin?(origin)
+    defp allowed_origin?(allowed_origin, origin, _conn), do: allowed_origin == origin
+
+    defp parse_origin(origin) when is_binary(origin) do
+      with true <- origin != "" and String.trim(origin) == origin,
+           {:ok, %URI{} = uri} <- URI.new(origin),
+           {:ok, scheme} <- origin_scheme(uri.scheme),
+           {:ok, host} <- normalize_origin_host(uri.host),
+           true <- is_nil(uri.userinfo) and is_nil(uri.path) and is_nil(uri.query) and is_nil(uri.fragment),
+           {:ok, port} <- origin_port(scheme, uri.port) do
+        {:ok, {scheme, host, port}}
+      else
+        _ -> :error
+      end
+    end
+
+    defp parse_origin(_origin), do: :error
+
+    defp origin_scheme(scheme) when is_binary(scheme) do
+      case String.downcase(scheme) do
+        scheme when scheme in ["http", "https"] -> {:ok, scheme}
+        _ -> :error
+      end
+    end
+
+    defp origin_scheme(_scheme), do: :error
+
+    defp origin_port("http", nil), do: {:ok, 80}
+    defp origin_port("https", nil), do: {:ok, 443}
+    defp origin_port(_scheme, port) when is_integer(port) and port in 1..65_535, do: {:ok, port}
+    defp origin_port(_scheme, _port), do: :error
+
+    defp normalize_origin_host(host) when is_binary(host) do
+      case :inet.parse_address(String.to_charlist(strip_brackets(host))) do
+        {:ok, address} ->
+          {:ok, {:ip, address}}
+
+        {:error, _reason} ->
+          if Regex.match?(~r/\A[a-z0-9._~-]+\z/i, host) do
+            {:ok, {:name, String.downcase(host)}}
+          else
+            :error
+          end
+      end
+    end
+
+    defp normalize_origin_host(_host), do: :error
+
+    defp strip_brackets(host) do
+      case host do
+        "[" <> rest ->
+          if String.ends_with?(rest, "]"), do: String.slice(rest, 0..-2//1), else: host
+
+        _ ->
+          host
+      end
+    end
+
+    defp same_origin?({scheme, host, port}, conn) do
+      request_scheme = conn.scheme |> to_string() |> String.downcase()
+
+      case normalize_origin_host(to_string(conn.host)) do
+        {:ok, request_host} ->
+          request_scheme == scheme and
+            request_host == host and
+            effective_port(request_scheme, conn.port) == port
+
+        :error ->
+          false
+      end
+    end
+
+    defp loopback_origin?({scheme, {:name, "localhost"}, _port}) when scheme in ["http", "https"], do: true
+
+    defp loopback_origin?({scheme, {:ip, {127, _, _, _}}, _port}) when scheme in ["http", "https"], do: true
+
+    defp loopback_origin?({scheme, {:ip, {0, 0, 0, 0, 0, 0, 0, 1}}, _port}) when scheme in ["http", "https"] do
+      true
+    end
+
+    defp loopback_origin?(_origin), do: false
+
+    defp effective_port("http", nil), do: 80
+    defp effective_port("https", nil), do: 443
+    defp effective_port(_scheme, port), do: port
+
+    defp reject_origin(conn) do
+      conn
+      |> put_resp_content_type("application/json")
+      |> send_resp(403, JSON.encode!(%{"error" => "forbidden"}))
+      |> halt()
+    end
 
     defp session_store_adapter(server) do
       case ServerSupervisor.get_session_config(server) do
