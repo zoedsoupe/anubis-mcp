@@ -136,6 +136,21 @@ defmodule Anubis.Server.ExtensionMethodsTest do
       end
     end
 
+    test "an explicit extension_methods/0 is validated too" do
+      source = """
+      defmodule Anubis.Server.ExtensionMethodsTest.ExplicitShadowingServer do
+        use Anubis.Server, name: "explicit", version: "1.0.0"
+
+        @impl Anubis.Server
+        def extension_methods, do: ["tools/call"]
+      end
+      """
+
+      assert_raise ArgumentError, ~r/methods the protocol defines: \["tools\/call"\]/, fn ->
+        Code.compile_string(source)
+      end
+    end
+
     test "a method the protocol defines cannot be declared" do
       for method <- ["tools/list", "initialize", "server/discover", "resources/subscribe"] do
         assert_raise ArgumentError, ~r/methods the protocol defines/, fn ->

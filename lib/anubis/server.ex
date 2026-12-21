@@ -864,6 +864,12 @@ defmodule Anubis.Server do
     if not Module.defines?(env.module, {:server_info, 0}) do
       validate_server_info!(module, name, version)
     end
+
+    # An explicit `def extension_methods` skips the `use` option validation, so
+    # check what it actually returns.
+    if Anubis.exported?(module, :extension_methods, 0) do
+      validate_extension_methods!(module, module.extension_methods())
+    end
   end
 
   @doc false
