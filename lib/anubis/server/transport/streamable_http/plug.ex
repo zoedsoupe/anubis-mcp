@@ -51,6 +51,7 @@ if Code.ensure_loaded?(Plug) do
     alias Anubis.Server.Supervisor, as: ServerSupervisor
     alias Anubis.Server.Transport.Session
     alias Anubis.Server.Transport.StreamableHTTP
+    alias Anubis.Server.Transport.StreamableHTTP.RequestDispatch
     alias Anubis.Server.Transport.StreamableHTTP.ResponseStream
     alias Anubis.Server.Transport.StreamableHTTP.StatelessBinding
     alias Anubis.SSE.Streaming
@@ -410,7 +411,7 @@ if Code.ensure_loaded?(Plug) do
     end
 
     defp handle_json_request(conn, session_pid, message, session_id, context, %{session_header: session_header} = opts) do
-      case Session.dispatch_request(session_pid, message, context, timeout: opts.timeout) do
+      case RequestDispatch.dispatch(session_pid, message, context, timeout: opts.timeout) do
         {:ok, response} when is_binary(response) ->
           conn
           |> put_resp_content_type("application/json")
@@ -450,7 +451,7 @@ if Code.ensure_loaded?(Plug) do
           :erlang.unalias(stream)
         end
       else
-        reply.(conn, Session.dispatch_request(session_pid, message, context, timeout: opts.timeout))
+        reply.(conn, RequestDispatch.dispatch(session_pid, message, context, timeout: opts.timeout))
       end
     catch
       :exit, reason ->
