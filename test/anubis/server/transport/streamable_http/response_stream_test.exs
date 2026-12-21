@@ -109,10 +109,13 @@ defmodule Anubis.Server.Transport.StreamableHTTP.ResponseStreamTest do
       name: "streaming-server",
       version: "1.0.0",
       capabilities: [{:tools, list_changed?: true}],
-      protocol_versions: ["2026-07-28"]
+      protocol_versions: ["2026-07-28", "2025-06-18"]
 
     alias Anubis.Server.Frame
     alias Anubis.Server.Handlers
+
+    @impl true
+    def concurrent_tools, do: ["slow"]
 
     component(ProgressTool, name: "progress")
     component(SlowTool, name: "slow")
@@ -175,6 +178,89 @@ defmodule Anubis.Server.Transport.StreamableHTTP.ResponseStreamTest do
     on_exit(fn -> :persistent_term.erase({ServerSupervisor, server, :session_config}) end)
 
     %{opts: StreamableHTTPPlug.init(server: server)}
+  end
+
+  defp legacy(opts, sid, method, params, id) do
+    body = %{"jsonrpc" => "2.0", "method" => method, "params" => params}
+    body = if id, do: Map.put(body, "id", id), else: body
+    req = :post |> conn("/", JSON.encode!(body)) |> put_req_header("content-type", "application/json")
+
+    req =
+      if opts[:closed_socket], do: Map.update!(req, :adapter, fn {_, payload} -> {ClosedSocket, payload} end), else: req
+
+    req = if sid, do: put_req_header(req, "mcp-session-id", sid), else: req
+    accept = if method == "tools/call", do: "application/json, text/event-stream", else: "application/json"
+    req |> put_req_header("accept", accept) |> StreamableHTTPPlug.call(opts)
+  end
+
+  defp open_session(opts) do
+    Process.register(self(), ResponseStreamTest)
+
+    init =
+      legacy(
+        opts,
+        nil,
+        "initialize",
+        %{
+          "protocolVersion" => "2025-06-18",
+          "capabilities" => %{},
+          "clientInfo" => %{"name" => "test", "version" => "1"}
+        },
+        1
+      )
+
+    [sid] = get_resp_header(init, "mcp-session-id")
+    assert legacy(opts, sid, "notifications/initialized", %{}, nil).status == 202
+    sid
+  end
+
+  defp invoke(opts, sid, name, id) do
+    Task.async(fn ->
+      legacy(opts, sid, "tools/call", %{"name" => name, "arguments" => %{}, "_meta" => %{"progressToken" => id}}, id)
+    end)
+  end
+
+  test "session POST streams keepalives and isolated progress while reads finish", %{opts: opts} do
+    sid = open_session(opts)
+    wait = invoke(opts, sid, "slow", 2)
+    assert_receive {:tool_running, tool}, 1000
+    send(wait.pid, :sse_keepalive)
+    read = Task.await(invoke(opts, sid, "progress", 3), 1000)
+    assert Enum.map(events(read), & &1["params"]["progressToken"]) == [3, 3, 3, nil]
+    send(tool, :finish)
+    result = Task.await(wait)
+    assert get_resp_header(result, "mcp-session-id") == [sid]
+    assert chunks(result) =~ ": keepalive"
+    assert [%{"params" => %{"progressToken" => 2}}, %{"id" => 2}] = events(result)
+  end
+
+  test "a disconnected session POST detaches until explicitly cancelled", %{opts: opts} do
+    sid = open_session(opts)
+    wait = invoke(Map.put(opts, :closed_socket, true), sid, "slow", 2)
+    assert_receive {:tool_running, tool}, 1000
+    monitor = Process.monitor(tool)
+    send(wait.pid, :sse_keepalive)
+    Task.await(wait)
+    assert Process.alive?(tool)
+    assert [%{"error" => _}] = events(Task.await(invoke(opts, sid, "progress", 2)))
+    duplicate = %{"name" => "progress", "arguments" => %{}, "_meta" => %{"progressToken" => 2}}
+    assert [%{"error" => _}] = events(legacy(opts, sid, "tools/call", duplicate, 4))
+    assert legacy(opts, sid, "notifications/cancelled", %{"requestId" => 2}, nil).status == 202
+    assert_receive {:DOWN, ^monitor, :process, ^tool, _}, 1000
+    assert List.last(events(Task.await(invoke(opts, sid, "progress", 3))))["id"] == 3
+  end
+
+  test "cancelling one wait leaves the other running", %{opts: opts} do
+    sid = open_session(opts)
+    first = invoke(opts, sid, "slow", 2)
+    assert_receive {:tool_running, one}, 1000
+    second = invoke(opts, sid, "slow", 3)
+    assert_receive {:tool_running, two}, 1000
+    assert legacy(opts, sid, "notifications/cancelled", %{"requestId" => 2}, nil).status == 202
+    assert [%{"id" => 2, "error" => _}] = events(Task.await(first))
+    refute Process.alive?(one)
+    send(two, :finish)
+    assert List.last(events(Task.await(second)))["id"] == 3
   end
 
   @tag event_store: true

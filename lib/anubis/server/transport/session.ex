@@ -28,6 +28,9 @@ defmodule Anubis.Server.Transport.Session do
   session. Keys are transport-specific; the ones consumed by
   `Anubis.Server.Session` are:
 
+    * `:response_stream` — temporary process alias for session POST progress. Dispatchers
+      must forward progress and completion in order. Delegating to the local
+      dispatcher preserves ordering in the dedicated POST dispatch process.
     * `:assigns` — map merged into the frame assigns
     * `:req_headers` — HTTP request headers, exposed on the context
     * `:remote_ip` — client IP, exposed on the context

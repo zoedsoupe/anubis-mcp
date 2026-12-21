@@ -21,6 +21,8 @@ defmodule Anubis.Server.Session.Scheduler do
           method: String.t(),
           stateless: Stateless.t() | nil,
           cache_hints: %{String.t() => term()} | nil,
+          response_stream: reference() | nil,
+          progress_token: term(),
           retry?: boolean()
         }
 
@@ -79,6 +81,12 @@ defmodule Anubis.Server.Session.Scheduler do
   """
   @spec handle_down(term(), state(), callbacks()) :: {:noreply, state()} | {:stop, term(), state()}
   def handle_down(reason, %{in_flight: inflight} = state, callbacks) do
+    GenServer.reply(inflight.from, crash_reply(inflight, reason))
+    state = complete_request(%{state | in_flight: nil}, inflight.request_id)
+    finalize_after_task(state, callbacks)
+  end
+
+  defp crash_reply(inflight, reason) do
     Logging.server_event(
       "request_task_crashed",
       %{request_id: inflight.request_id, method: inflight.method, reason: inspect(reason)},
@@ -92,12 +100,7 @@ defmodule Anubis.Server.Session.Scheduler do
     )
 
     error = Error.protocol(:internal_error, %{message: "Tool execution crashed"})
-    reply = {:ok, encode_reply(Error.build_json_rpc(error, inflight.request_id))}
-
-    state = complete_request(%{state | in_flight: nil}, inflight.request_id)
-    GenServer.reply(inflight.from, reply)
-
-    finalize_after_task(state, callbacks)
+    {:ok, encode_reply(Error.build_json_rpc(error, inflight.request_id))}
   end
 
   @doc """
@@ -112,7 +115,11 @@ defmodule Anubis.Server.Session.Scheduler do
 
     cond do
       in_flight?(state, request_id) ->
-        cancel_in_flight(state, request_id, reason, callbacks)
+        cancel_in_flight(state, reason, callbacks)
+
+      flight = Enum.find(Map.values(state.concurrent), &(&1.request_id == request_id)) ->
+        state = cancel_running(state, flight, reason)
+        {:noreply, %{state | concurrent: Map.delete(state.concurrent, flight.ref)}}
 
       queued?(state, request_id) ->
         cancel_queued(state, request_id, reason)
@@ -133,8 +140,11 @@ defmodule Anubis.Server.Session.Scheduler do
   session termination, terminating the in-flight worker task.
   """
   @spec reply_pending(state(), Error.t()) :: :ok
-  def reply_pending(%{in_flight: in_flight, request_queue: q, task_supervisor: task_supervisor}, error) do
-    if in_flight do
+  def reply_pending(
+        %{in_flight: in_flight, request_queue: q, task_supervisor: task_supervisor, concurrent: running},
+        error
+      ) do
+    for in_flight <- List.wrap(in_flight) ++ Map.values(running) do
       Task.Supervisor.terminate_child(task_supervisor, in_flight.pid)
       Process.demonitor(in_flight.ref, [:flush])
       flush_task_reply(in_flight.ref)
@@ -149,7 +159,64 @@ defmodule Anubis.Server.Session.Scheduler do
     end)
   end
 
-  defp dispatch_request(%{"id" => request_id, "method" => method} = request, transport_context, from, state, frame_fn) do
+  # Concurrent calls must remain unambiguous for cancellation and progress.
+  def conflict?(request, state, parallel?) do
+    token = progress_token(request)
+    matches = fn id, other -> id === request["id"] or (not is_nil(token) and token === other) end
+
+    (not is_nil(token) and Enum.any?(state.tasks, fn {_, task} -> task.progress_token === token end)) or
+      Enum.any?(state.concurrent, fn {_, f} -> matches.(f.request_id, f.progress_token) end) or
+      (parallel? and
+         (Enum.any?(List.wrap(state.in_flight), &matches.(&1.request_id, &1.progress_token)) or
+            Enum.any?(:queue.to_list(state.request_queue), fn {queued, _, _} ->
+              matches.(queued["id"], progress_token(queued))
+            end)))
+  end
+
+  defp progress_token(%{"params" => %{"_meta" => %{"progressToken" => token}}}), do: token
+  defp progress_token(_), do: nil
+
+  def progress_stream(state, token) do
+    Enum.find_value(List.wrap(state.in_flight) ++ Map.values(state.concurrent), fn flight ->
+      if flight.progress_token === token, do: flight.response_stream
+    end)
+  end
+
+  @max_concurrent 16
+  def dispatch_concurrent(request, ctx, from, state, frame) do
+    if map_size(state.concurrent) >= @max_concurrent do
+      error = Error.execution("Too many concurrent tool calls", %{})
+      {:reply, {:ok, encode_reply(Error.build_json_rpc(error, request["id"]))}, state}
+    else
+      {flight, state} = start_request(request, ctx, from, state, frame)
+      {:noreply, %{state | concurrent: Map.put(state.concurrent, flight.ref, flight)}}
+    end
+  end
+
+  def finish_concurrent(ref, outcome, state) do
+    Process.demonitor(ref, [:flush])
+    {flight, running} = Map.pop!(state.concurrent, ref)
+
+    reply =
+      case outcome do
+        {:ok, result} ->
+          {reply, _snapshot} = decode_task_result(result, flight, state)
+          reply
+
+        {:error, reason} ->
+          crash_reply(flight, reason)
+      end
+
+    GenServer.reply(flight.from, reply)
+    {:noreply, complete_request(%{state | concurrent: running}, flight.request_id)}
+  end
+
+  defp dispatch_request(request, ctx, from, state, frame_fn) do
+    {flight, state} = start_request(request, ctx, from, state, frame_fn.(state, ctx))
+    %{state | in_flight: flight}
+  end
+
+  defp start_request(%{"id" => request_id, "method" => method} = request, transport_context, from, state, frame) do
     Logging.server_event("handling_request", %{
       id: request_id,
       method: method,
@@ -164,7 +231,7 @@ defmodule Anubis.Server.Session.Scheduler do
       %{id: request_id, method: method}
     )
 
-    frame = Frame.put_request_meta(frame_fn.(state, transport_context), request)
+    frame = Frame.put_request_meta(frame, request)
     module = state.server_module
     session = self()
 
@@ -174,20 +241,21 @@ defmodule Anubis.Server.Session.Scheduler do
         do_handle_request(module, request, frame, method)
       end)
 
-    %{
-      state
-      | in_flight: %{
-          ref: task.ref,
-          pid: task.pid,
-          request_id: request_id,
-          from: from,
-          started_at: System.monotonic_time(:millisecond),
-          method: method,
-          stateless: Stateless.context(transport_context),
-          cache_hints: cache_hints(request, transport_context, state),
-          retry?: retry?(request)
-        }
+    flight = %{
+      response_stream: (transport_context || %{})[:response_stream],
+      progress_token: Frame.progress_token(frame),
+      ref: task.ref,
+      pid: task.pid,
+      request_id: request_id,
+      from: from,
+      started_at: System.monotonic_time(:millisecond),
+      method: method,
+      stateless: Stateless.context(transport_context),
+      cache_hints: cache_hints(request, transport_context, state),
+      retry?: retry?(request)
     }
+
+    {flight, state}
   end
 
   defp cache_hints(%{"method" => method} = request, transport_context, state) do
@@ -317,7 +385,13 @@ defmodule Anubis.Server.Session.Scheduler do
     Enum.any?(:queue.to_list(q), fn {%{"id" => id}, _ctx, _from} -> id == rid end)
   end
 
-  defp cancel_in_flight(%{in_flight: inflight} = state, request_id, reason, callbacks) do
+  defp cancel_in_flight(%{in_flight: inflight} = state, reason, callbacks) do
+    state = cancel_running(state, inflight, reason)
+    finalize_after_task(%{state | in_flight: nil}, callbacks)
+  end
+
+  defp cancel_running(state, inflight, reason) do
+    request_id = inflight.request_id
     Task.Supervisor.terminate_child(state.task_supervisor, inflight.pid)
     Process.demonitor(inflight.ref, [:flush])
     flush_task_reply(inflight.ref)
@@ -336,8 +410,7 @@ defmodule Anubis.Server.Session.Scheduler do
     reply = {:ok, encode_reply(Error.build_json_rpc(error, request_id))}
     GenServer.reply(inflight.from, reply)
 
-    state = complete_request(%{state | in_flight: nil}, request_id)
-    finalize_after_task(state, callbacks)
+    complete_request(state, request_id)
   end
 
   defp cancel_queued(state, request_id, reason) do

@@ -24,6 +24,9 @@ defmodule TasksStubServer do
 
   alias Anubis.Server.Component
 
+  @impl true
+  def concurrent_tools, do: ["no_tasks"]
+
   defmodule WaitSignalAdd do
     @moduledoc "Adds two integers after waiting for a `{:proceed, sig}` message."
     use Component, type: :tool, task_support: :optional

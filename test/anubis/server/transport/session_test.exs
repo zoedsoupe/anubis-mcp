@@ -44,6 +44,46 @@ defmodule Anubis.Server.Transport.SessionTest do
       assert id == ping["id"]
     end
 
+    test "progress and completion reach the POST through the same dispatcher" do
+      stream = :erlang.alias()
+      session = self()
+      message = build_request("tools/call", %{"name" => "slow", "arguments" => %{}})
+
+      task =
+        Task.async(fn ->
+          result = Local.dispatch_request(session, message, %{response_stream: stream}, timeout: :infinity)
+          send(session, {:finished, result})
+        end)
+
+      assert_receive {:"$gen_call", from, {:mcp_request, ^message, %{response_stream: relay}}}
+      # The session cannot bypass the dispatcher, even on the last progress event.
+      refute relay == stream
+      send(relay, {:request_progress, relay, "first"})
+      assert_receive {:request_progress, ^stream, "first"}
+      send(relay, {:request_progress, relay, "last"})
+      GenServer.reply(from, {:ok, "done"})
+      Task.await(task)
+      assert_receive next
+      assert next == {:request_progress, stream, "last"}
+      assert_receive {:finished, {:ok, "done"}}
+      :erlang.unalias(stream)
+    end
+
+    test "a streaming dispatch still times out without a reply" do
+      session = self()
+      stream = :erlang.alias()
+
+      task =
+        Task.async(fn ->
+          catch_exit(Local.dispatch_request(session, build_request("ping"), %{response_stream: stream}, timeout: 50))
+        end)
+
+      assert_receive {:"$gen_call", _, {:mcp_request, _, %{response_stream: relay}}}
+      send(relay, {:request_progress, relay, "working"})
+      assert Task.await(task) == :timeout
+      :erlang.unalias(stream)
+    end
+
     test "dispatch_notification/3 delivers the notification asynchronously", %{server: session} do
       notification = build_notification("notifications/initialized", %{})
 
