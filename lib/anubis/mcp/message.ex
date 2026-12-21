@@ -251,23 +251,31 @@ defmodule Anubis.MCP.Message do
   - `{:error, reason}` if parsing fails
   """
   @spec decode(binary()) :: {:ok, [map()]} | {:error, atom()}
-  def decode(data) when is_binary(data) do
-    data
-    |> split_lines()
-    |> validate_all_messages(&schema_module/1)
-  end
+  def decode(data) when is_binary(data), do: decode(data, [])
 
   @doc """
   Decodes raw data, validating each message against the given protocol
-  version module.
+  version module, or, when given a keyword list of options, against the
+  version each message declares, as `decode/1` does.
+
+  ## Options
+
+    * `:extension_methods` - request methods, outside the protocol version,
+      that a server declared for an extension. See `validate_message/3`.
 
   Returns the same shapes as `decode/1`.
   """
-  @spec decode(binary(), module()) :: {:ok, [map()]} | {:error, atom()}
-  def decode(data, protocol_module) when is_binary(data) do
+  @spec decode(binary(), module() | keyword()) :: {:ok, [map()]} | {:error, atom()}
+  def decode(data, opts) when is_binary(data) and is_list(opts) do
     data
     |> split_lines()
-    |> validate_all_messages(fn _message -> protocol_module end)
+    |> validate_all_messages(&schema_module/1, opts)
+  end
+
+  def decode(data, protocol_module) when is_binary(data) and is_atom(protocol_module) do
+    data
+    |> split_lines()
+    |> validate_all_messages(fn _message -> protocol_module end, [])
   end
 
   defp split_lines(data) do
@@ -293,14 +301,14 @@ defmodule Anubis.MCP.Message do
     end
   end
 
-  defp validate_all_messages(messages, module_fun) do
+  defp validate_all_messages(messages, module_fun, opts) do
     messages
     |> Enum.reduce_while({:ok, []}, fn
       {:invalid, reason}, _acc ->
         {:halt, {:error, reason}}
 
       message, {:ok, acc} ->
-        case validate_message(message, module_fun.(message)) do
+        case validate_message(message, module_fun.(message), opts) do
           {:ok, validated} -> {:cont, {:ok, [validated | acc]}}
           error -> {:halt, error}
         end
@@ -316,16 +324,25 @@ defmodule Anubis.MCP.Message do
   `params._meta`, or the latest registered version when it declares none: the
   same choice `decode/1` makes for each message it parses.
   """
-  def validate_message(message), do: validate_message(message, schema_module(message))
+  def validate_message(message), do: validate_message(message, [])
 
   @doc """
   Validates a decoded JSON message against the given protocol version module.
+
+  Given a keyword list instead of a module, validates against the version the
+  message declares, as `validate_message/1` does, with the options of
+  `validate_message/3`.
 
   A message whose method is not part of the version fails with
   `{:error, :method_not_found}`; malformed messages fail with
   `{:error, :invalid_request}`.
   """
-  def validate_message(message, protocol_module) when is_map(message) do
+  @spec validate_message(map(), module() | keyword()) :: {:ok, map()} | {:error, atom()}
+  def validate_message(message, opts) when is_map(message) and is_list(opts) do
+    validate_message(message, schema_module(message), opts)
+  end
+
+  def validate_message(message, protocol_module) when is_map(message) and is_atom(protocol_module) do
     with :ok <- validate_jsonrpc_envelope(message),
          {:ok, validated} <- Peri.validate(mcp_message_schema(protocol_module), message) do
       {:ok, validated}
@@ -335,6 +352,62 @@ defmodule Anubis.MCP.Message do
 
       {:error, _} ->
         classify_schema_failure(message, protocol_module)
+    end
+  end
+
+  @doc """
+  Validates a decoded JSON message against the given protocol version module,
+  admitting the extension methods a server declared.
+
+  ## Options
+
+    * `:extension_methods` - request methods a server declared for an
+      extension (see the `:extension_methods` option of `use Anubis.Server`).
+      A request naming one of them, and no method of the protocol version, is
+      validated as a JSON-RPC request of that version's era: in the stateless
+      era its `params` must carry the request `_meta`. Its `params` are
+      returned as sent, since the protocol does not model them; validating
+      them is the handler's job. Every other message is validated exactly as
+      by `validate_message/2`.
+
+  ## Examples
+
+      iex> request = %{"jsonrpc" => "2.0", "id" => 1, "method" => "skills/list", "params" => %{"cursor" => "a"}}
+      iex> Anubis.MCP.Message.validate_message(request, Anubis.Protocol.V2025_11_25, [])
+      {:error, :method_not_found}
+      iex> Anubis.MCP.Message.validate_message(request, Anubis.Protocol.V2025_11_25, extension_methods: ["skills/list"])
+      {:ok, request}
+  """
+  @spec validate_message(map(), module(), keyword()) :: {:ok, map()} | {:error, atom()}
+  def validate_message(message, protocol_module, opts)
+      when is_map(message) and is_atom(protocol_module) and is_list(opts) do
+    if extension_request?(message, protocol_module, Keyword.get(opts, :extension_methods, [])) do
+      validate_extension_request(message, protocol_module)
+    else
+      validate_message(message, protocol_module)
+    end
+  end
+
+  defp extension_request?(%{"method" => method} = message, protocol_module, [_ | _] = extension_methods)
+       when is_binary(method) do
+    jsonrpc_request_envelope?(message) and method in extension_methods and
+      method not in protocol_module.request_methods()
+  end
+
+  defp extension_request?(_message, _protocol_module, _extension_methods), do: false
+
+  # Only the envelope (and, in the stateless era, the request `_meta`) is
+  # checked: Peri drops the keys a schema does not declare, so the params of a
+  # method the protocol does not model are returned as sent.
+  defp validate_extension_request(%{"method" => method} = message, protocol_module) do
+    schema =
+      if protocol_module.era() == :stateless,
+        do: Schema.stateless_request_branch(method, %{}),
+        else: Schema.request_branch(method, :map)
+
+    case Peri.validate(schema, message) do
+      {:ok, _validated} -> {:ok, message}
+      {:error, _errors} -> {:error, :invalid_request}
     end
   end
 

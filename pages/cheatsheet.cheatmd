@@ -84,6 +84,8 @@ end
 
 Capabilities: `:tools`, `:resources`, `:prompts`, `:logging`, `:completion`. Options: `subscribe?:`, `list_changed?:`.
 
+Extension methods: `extension_methods: ["skills/list"]`, answered in `handle_request/2`.
+
 ### Starting
 
 ```elixir

@@ -68,6 +68,39 @@ defmodule Anubis.Server do
       use Anubis.Server,
         capabilities: [:tools, extensions: %{"io.modelcontextprotocol/ui" => %{}}]
 
+  ## Extension methods
+
+  An extension may define JSON-RPC methods of its own, such as `skills/list`
+  and `skills/get` in the Skills extension. Transports reject any method the
+  negotiated protocol version does not model with `-32601`, so declare the
+  methods a server implements with `:extension_methods`, and answer them in
+  `c:handle_request/2`:
+
+      use Anubis.Server,
+        name: "skills-server",
+        version: "1.0.0",
+        capabilities: [extensions: %{"io.modelcontextprotocol/skills" => %{}}],
+        extension_methods: ["skills/list", "skills/get"]
+
+      @impl true
+      def handle_request(%{"method" => "skills/list"}, frame) do
+        {:reply, %{"skills" => []}, frame}
+      end
+
+  A declared method passes transport validation in both protocol eras and
+  reaches `c:handle_request/2` with the same frame, authorization and assigns
+  as any other request. Over stateless HTTP the request still needs a matching
+  `Mcp-Method` header and the request `_meta`, and its result gets the
+  `resultType` every stateless result carries. Its `params` are not validated
+  against a schema, so check them in the handler. A method the protocol already
+  defines cannot be declared, nor can one starting with `rpc.`, which JSON-RPC
+  reserves. Declaring a method does not advertise it: advertise the extension
+  under `capabilities`. Neither declaring nor advertising negotiates support
+  with the peer, so a handler or the host stays responsible for the fallback
+  or the rejection when the peer does not support the extension. Requests your clauses do not
+  match, standard methods included, fall through to the default routing, which
+  answers a declared method it does not know with `-32601`.
+
   ## Components
 
   Register tools, resources, and prompts as components:
@@ -206,6 +239,17 @@ defmodule Anubis.Server do
   The `initialize` handshake only negotiates legacy versions.
   """
   @callback supported_protocol_versions() :: [String.t()]
+
+  @doc """
+  Returns the extension request methods this server answers in `c:handle_request/2`.
+
+  Defaults to the `:extension_methods` use option, or `[]`. Transports admit a
+  request for one of these methods instead of rejecting it with `-32601`; see
+  "Extension methods" in the module documentation. Admission does not check
+  that the peer supports the extension: the handler decides what to do when it
+  does not.
+  """
+  @callback extension_methods() :: [String.t()]
 
   @doc """
   Returns optional instructions describing how to use the server and its features.
@@ -407,6 +451,7 @@ defmodule Anubis.Server do
                       handle_elicitation: 3,
                       server_instructions: 0,
                       cache_hints: 1,
+                      extension_methods: 0,
                       handle_session_expired: 2,
                       serialize_assigns: 1
 
@@ -504,6 +549,7 @@ defmodule Anubis.Server do
       unquote(maybe_define_server_info(env.module, opts[:name], opts[:version], opts[:icons], opts[:website_url]))
       unquote(maybe_define_server_capabilities(env.module, opts[:capabilities]))
       unquote(maybe_define_protocol_versions(env.module, opts[:protocol_versions]))
+      unquote(maybe_define_extension_methods(env.module, opts[:extension_methods]))
       unquote(maybe_define_server_instructions(env.module, opts[:instructions]))
 
       defoverridable handle_request: 2
@@ -711,6 +757,50 @@ defmodule Anubis.Server do
     end
   end
 
+  defp maybe_define_extension_methods(module, extension_methods) do
+    if not Module.defines?(module, {:extension_methods, 0}) do
+      methods = validate_extension_methods!(module, extension_methods || [])
+
+      quote generated: true do
+        @impl Anubis.Server
+        def extension_methods, do: unquote(methods)
+      end
+    end
+  end
+
+  @doc false
+  def validate_extension_methods!(module, methods) do
+    if not (is_list(methods) and Enum.all?(methods, &(is_binary(&1) and &1 != ""))) do
+      raise ArgumentError,
+            "#{inspect(module)}: :extension_methods must be a list of non-empty strings, got: #{inspect(methods)}"
+    end
+
+    case Enum.filter(methods, &String.starts_with?(&1, "rpc.")) do
+      [] ->
+        :ok
+
+      rpc_reserved ->
+        raise ArgumentError,
+              "#{inspect(module)}: :extension_methods cannot declare methods starting with the JSON-RPC reserved prefix \"rpc.\": #{inspect(rpc_reserved)}"
+    end
+
+    case Enum.filter(methods, &(&1 in protocol_methods())) do
+      [] ->
+        Enum.uniq(methods)
+
+      reserved ->
+        raise ArgumentError,
+              "#{inspect(module)}: :extension_methods cannot declare methods the protocol defines: #{inspect(reserved)}"
+    end
+  end
+
+  defp protocol_methods do
+    Enum.flat_map(@protocol_versions, fn version ->
+      {:ok, protocol_module} = Anubis.Protocol.Registry.get(version)
+      protocol_module.request_methods() ++ protocol_module.notification_methods()
+    end)
+  end
+
   @doc false
   defp maybe_define_server_instructions(module, instructions) do
     if not Module.defines?(module, {:server_instructions, 0}) do
@@ -798,6 +888,12 @@ defmodule Anubis.Server do
 
     if not Module.defines?(env.module, {:server_info, 0}) do
       validate_server_info!(module, name, version)
+    end
+
+    # An explicit `def extension_methods` skips the `use` option validation, so
+    # check what it actually returns.
+    if Anubis.exported?(module, :extension_methods, 0) do
+      validate_extension_methods!(module, module.extension_methods())
     end
   end
 

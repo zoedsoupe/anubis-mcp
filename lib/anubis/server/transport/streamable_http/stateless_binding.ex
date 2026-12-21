@@ -69,6 +69,7 @@ if Code.ensure_loaded?(Plug) do
     alias Anubis.MCP.Message
     alias Anubis.Protocol.Registry, as: ProtocolRegistry
     alias Anubis.Protocol.Schema
+    alias Anubis.Server.Handlers
     alias Anubis.Server.McpParam
     alias Anubis.Server.Stateless
     alias Anubis.Server.Supervisor, as: ServerSupervisor
@@ -244,7 +245,7 @@ if Code.ensure_loaded?(Plug) do
     defp admit(conn, raw, version, context, opts) do
       with :ok <- validate_id(raw),
            :ok <- validate_request_meta(raw),
-           {:ok, message} <- Message.validate_message(raw) do
+           {:ok, message} <- Message.validate_message(raw, extension_methods: Handlers.extension_methods(opts.server)) do
         serve(conn, message, version, context, opts)
       else
         {:error, reason} -> send_decode_error(conn, reason, request_id(raw))
