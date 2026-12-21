@@ -127,21 +127,51 @@ defmodule Anubis.Server.Authorization do
   @doc """
   Builds the `WWW-Authenticate` header value for a 401 unauthorized response.
 
-  Includes `resource_metadata` URL per RFC 9728.
+  Includes `resource_metadata` URL per RFC 9728 and, when configured, the
+  supported scopes as the RFC 6750 `scope` parameter.
 
   ## Examples
 
       Authorization.build_www_authenticate(config, :unauthorized)
-      # => ~s(Bearer realm="mcp", resource_metadata="https://api.example.com/.well-known/oauth-protected-resource")
+      # => ~s(Bearer realm="mcp", resource_metadata="https://api.example.com/.well-known/oauth-protected-resource", scope="tools:read tools:write")
   """
-  @spec build_www_authenticate(config(), :unauthorized | {:insufficient_scope, String.t()}) :: String.t()
+  @spec build_www_authenticate(config(), :unauthorized | {:insufficient_scope, String.t() | [String.t()]}) ::
+          String.t()
   def build_www_authenticate(config, :unauthorized) do
-    metadata_url = well_known_url(config.resource)
-    ~s(Bearer realm="#{config.realm}", resource_metadata="#{metadata_url}")
+    build_www_authenticate([
+      {"realm", config.realm},
+      {"resource_metadata", well_known_url(config.resource)},
+      {"scope", config.scopes_supported}
+    ])
   end
 
   def build_www_authenticate(config, {:insufficient_scope, required_scope}) do
-    ~s(Bearer realm="#{config.realm}", error="insufficient_scope", scope="#{required_scope}")
+    build_www_authenticate([
+      {"realm", config.realm},
+      {"resource_metadata", well_known_url(config.resource)},
+      {"error", "insufficient_scope"},
+      {"scope", required_scope}
+    ])
+  end
+
+  defp build_www_authenticate(params) do
+    params =
+      params
+      |> Enum.map(fn {name, value} -> {name, challenge_value(value)} end)
+      |> Enum.reject(fn {_name, value} -> value in [nil, ""] end)
+
+    "Bearer " <> Enum.map_join(params, ", ", fn {name, value} -> ~s(#{name}="#{escape_quoted_string(value)}") end)
+  end
+
+  defp challenge_value(values) when is_list(values), do: Enum.join(values, " ")
+  defp challenge_value(value), do: value
+
+  defp escape_quoted_string(value) do
+    value
+    |> to_string()
+    |> String.replace(~r/[\r\n]/, "")
+    |> String.replace("\\", "\\\\")
+    |> String.replace("\"", "\\\"")
   end
 
   @doc """

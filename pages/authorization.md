@@ -24,7 +24,13 @@ Every request to the server must include a valid bearer token:
 Authorization: Bearer <token>
 ```
 
-Requests without a token or with an invalid token receive a `401 Unauthorized` response with a `WWW-Authenticate` header pointing to the protected resource metadata document.
+Requests without a token or with an invalid token receive a `401 Unauthorized` response with a `WWW-Authenticate` header pointing to the protected resource metadata document. When `scopes_supported` is configured, the challenge also advertises those scopes through the RFC 6750 `scope` parameter:
+
+```http
+WWW-Authenticate: Bearer realm="mcp", resource_metadata="https://api.example.com/.well-known/oauth-protected-resource", scope="tools:read tools:write"
+```
+
+A `403 Forbidden` challenge with `error="insufficient_scope"` carries the same `realm` and `resource_metadata` values together with the scopes required by the rejected request.
 
 ## Validators
 
