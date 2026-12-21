@@ -159,6 +159,14 @@ defmodule Anubis.Server.ExtensionMethodsTest do
       end
     end
 
+    test "a notification the protocol defines cannot be declared" do
+      for method <- ["notifications/initialized", "notifications/cancelled"] do
+        assert_raise ArgumentError, ~r/methods the protocol defines/, fn ->
+          Anubis.Server.validate_extension_methods!(__MODULE__, ["skills/list", method])
+        end
+      end
+    end
+
     test "methods starting with the JSON-RPC reserved rpc. prefix cannot be declared" do
       for method <- ["rpc.discover", "rpc."] do
         assert_raise ArgumentError, ~r/reserved prefix "rpc\."/, fn ->

@@ -362,14 +362,14 @@ defmodule MyApp.MCP.Server do
 
   def handle_request(%{"method" => "skills/get", "params" => %{"uri" => uri}}, frame) do
     case MyApp.Skills.fetch(frame.assigns.tenant, uri) do
-      {:ok, skill} -> {:reply, Map.merge(@cache, skill), frame}
+      {:ok, skill} -> {:reply, Map.put(@cache, "skill", skill), frame}
       :error -> {:error, Error.protocol(:invalid_params, %{message: "Unknown skill: #{uri}"}), frame}
     end
   end
 end
 ```
 
-The extension needs the `resources` capability because skill files are served through `resources/read`, and `skills/get` looks a skill up by `params.uri`. Revision 2026-07-28 requires `ttlMs` and `cacheScope` on complete results, and a handler that sets them keeps them.
+The extension needs the `resources` capability because skill files are served through `resources/read`, and `skills/get` looks a skill up by `params.uri` and returns the entry, the same map `skills/list` returns for it, under `result.skill` (here `MyApp.Skills.fetch/2` returns that entry map). Revision 2026-07-28 requires `ttlMs` and `cacheScope` on complete results, and a handler that sets them keeps them.
 
 Requests your clauses do not match, standard methods included, keep the default routing. A declared method goes through the same transport checks as any other request: authorization, the body limits, and over stateless HTTP the `Mcp-Method` header and the request `_meta`. It reaches the handler with the usual frame, so `frame.assigns` and `Anubis.Server.Frame.authorization/1` work as they do for tools. The stateless era adds `resultType` to the result as it does for every method.
 

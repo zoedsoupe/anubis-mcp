@@ -773,7 +773,7 @@ defmodule Anubis.Server do
               "#{inspect(module)}: :extension_methods cannot declare methods starting with the JSON-RPC reserved prefix \"rpc.\": #{inspect(rpc_reserved)}"
     end
 
-    case Enum.filter(methods, &(&1 in protocol_request_methods())) do
+    case Enum.filter(methods, &(&1 in protocol_methods())) do
       [] ->
         Enum.uniq(methods)
 
@@ -783,10 +783,10 @@ defmodule Anubis.Server do
     end
   end
 
-  defp protocol_request_methods do
+  defp protocol_methods do
     Enum.flat_map(@protocol_versions, fn version ->
       {:ok, protocol_module} = Anubis.Protocol.Registry.get(version)
-      protocol_module.request_methods()
+      protocol_module.request_methods() ++ protocol_module.notification_methods()
     end)
   end
 
