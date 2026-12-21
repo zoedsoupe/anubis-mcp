@@ -348,28 +348,34 @@ defmodule MyApp.MCP.Server do
   use Anubis.Server,
     name: "skills",
     version: "1.0.0",
-    capabilities: [extensions: %{"io.modelcontextprotocol/skills" => %{}}],
+    capabilities: [:resources, extensions: %{"io.modelcontextprotocol/skills" => %{}}],
     extension_methods: ["skills/list", "skills/get"]
 
   alias Anubis.MCP.Error
 
+  @cache %{"ttlMs" => 60_000, "cacheScope" => "private"}
+
   @impl Anubis.Server
   def handle_request(%{"method" => "skills/list"}, frame) do
-    {:reply, %{"skills" => MyApp.Skills.list(frame.assigns.tenant)}, frame}
+    {:reply, Map.put(@cache, "skills", MyApp.Skills.list(frame.assigns.tenant)), frame}
   end
 
-  def handle_request(%{"method" => "skills/get", "params" => %{"name" => name}}, frame) do
-    case MyApp.Skills.fetch(frame.assigns.tenant, name) do
-      {:ok, skill} -> {:reply, skill, frame}
-      :error -> {:error, Error.protocol(:invalid_params, %{message: "Unknown skill: #{name}"}), frame}
+  def handle_request(%{"method" => "skills/get", "params" => %{"uri" => uri}}, frame) do
+    case MyApp.Skills.fetch(frame.assigns.tenant, uri) do
+      {:ok, skill} -> {:reply, Map.merge(@cache, skill), frame}
+      :error -> {:error, Error.protocol(:invalid_params, %{message: "Unknown skill: #{uri}"}), frame}
     end
   end
 end
 ```
 
+The extension needs the `resources` capability because skill files are served through `resources/read`, and `skills/get` looks a skill up by `params.uri`. Revision 2026-07-28 requires `ttlMs` and `cacheScope` on complete results, and a handler that sets them keeps them.
+
 Requests your clauses do not match, standard methods included, keep the default routing. A declared method goes through the same transport checks as any other request: authorization, the body limits, and over stateless HTTP the `Mcp-Method` header and the request `_meta`. It reaches the handler with the usual frame, so `frame.assigns` and `Anubis.Server.Frame.authorization/1` work as they do for tools. The stateless era adds `resultType` to the result as it does for every method.
 
-Declared methods are admitted in both protocol eras, but only revision 2026-07-28 advertises `extensions` in the server capabilities, so a legacy client has no way to discover them. The protocol does not model their `params`, so validate them in the handler. A method the protocol already defines cannot be declared.
+Declared methods are admitted in both protocol eras, but only revision 2026-07-28 advertises `extensions` in the server capabilities, so a legacy client has no way to discover them. The protocol does not model their `params`, so validate them in the handler. A method the protocol already defines cannot be declared, and neither can one starting with `rpc.`, which JSON-RPC reserves.
+
+Declaring a method, or advertising the extension, does not negotiate support with the peer. Anubis admits the request either way, so your handlers, or the host application, are responsible for the fallback or the rejection when the peer lacks the extension, for example by checking `Anubis.Server.Frame.client_extension/2` as in the MCP Apps recipe above.
 
 ## MCP-level logging
 

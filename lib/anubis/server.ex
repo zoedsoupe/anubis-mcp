@@ -93,8 +93,11 @@ defmodule Anubis.Server do
   `Mcp-Method` header and the request `_meta`, and its result gets the
   `resultType` every stateless result carries. Its `params` are not validated
   against a schema, so check them in the handler. A method the protocol already
-  defines cannot be declared, and declaring a method does not advertise it:
-  advertise the extension under `capabilities`. Requests your clauses do not
+  defines cannot be declared, nor can one starting with `rpc.`, which JSON-RPC
+  reserves. Declaring a method does not advertise it: advertise the extension
+  under `capabilities`. Neither declaring nor advertising negotiates support
+  with the peer, so a handler or the host stays responsible for the fallback
+  or the rejection when the peer does not support the extension. Requests your clauses do not
   match, standard methods included, fall through to the default routing, which
   answers a declared method it does not know with `-32601`.
 
@@ -242,7 +245,9 @@ defmodule Anubis.Server do
 
   Defaults to the `:extension_methods` use option, or `[]`. Transports admit a
   request for one of these methods instead of rejecting it with `-32601`; see
-  "Extension methods" in the module documentation.
+  "Extension methods" in the module documentation. Admission does not check
+  that the peer supports the extension: the handler decides what to do when it
+  does not.
   """
   @callback extension_methods() :: [String.t()]
 
@@ -757,6 +762,15 @@ defmodule Anubis.Server do
     if not (is_list(methods) and Enum.all?(methods, &(is_binary(&1) and &1 != ""))) do
       raise ArgumentError,
             "#{inspect(module)}: :extension_methods must be a list of non-empty strings, got: #{inspect(methods)}"
+    end
+
+    case Enum.filter(methods, &String.starts_with?(&1, "rpc.")) do
+      [] ->
+        :ok
+
+      rpc_reserved ->
+        raise ArgumentError,
+              "#{inspect(module)}: :extension_methods cannot declare methods starting with the JSON-RPC reserved prefix \"rpc.\": #{inspect(rpc_reserved)}"
     end
 
     case Enum.filter(methods, &(&1 in protocol_request_methods())) do

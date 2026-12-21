@@ -159,6 +159,16 @@ defmodule Anubis.Server.ExtensionMethodsTest do
       end
     end
 
+    test "methods starting with the JSON-RPC reserved rpc. prefix cannot be declared" do
+      for method <- ["rpc.discover", "rpc."] do
+        assert_raise ArgumentError, ~r/reserved prefix "rpc\."/, fn ->
+          Anubis.Server.validate_extension_methods!(__MODULE__, ["skills/list", method])
+        end
+      end
+
+      assert ["skills/rpc.list"] = Anubis.Server.validate_extension_methods!(__MODULE__, ["skills/rpc.list"])
+    end
+
     test "methods must be non-empty strings" do
       for methods <- [[:skills_list], [""], "skills/list"] do
         assert_raise ArgumentError, ~r/list of non-empty strings/, fn ->
