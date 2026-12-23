@@ -73,6 +73,14 @@ Write tests for all new features and bug fixes:
 mix test
 ```
 
+The client authorization tests tagged `:keycloak` run the OAuth flows against a real Keycloak and are excluded by default. They need Docker and openssl:
+
+```bash
+test/support/keycloak/start.sh   # Keycloak nightly with cimd and resource-indicators
+mix test --only keycloak
+docker rm -f anubis-keycloak
+```
+
 ## Submitting Contributions
 
 1. Create a new branch for your feature or bugfix

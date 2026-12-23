@@ -94,6 +94,46 @@ defmodule Anubis.Client.AuthorizationTest do
     assert {:error, %{reason: :issuer_mismatch}} = Authorization.discover(ctx.url, ctx.opts)
   end
 
+  test "refuses authorization servers that do not advertise PKCE", ctx do
+    resource(ctx, "/.well-known/oauth-protected-resource/mcp")
+
+    Bypass.expect_once(ctx.bypass, "GET", "/.well-known/oauth-authorization-server/tenant", fn conn ->
+      document = %{
+        "issuer" => ctx.origin <> "/tenant",
+        "authorization_endpoint" => ctx.origin <> "/authorize",
+        "token_endpoint" => ctx.origin <> "/token",
+        "response_types_supported" => ["code"]
+      }
+
+      Plug.Conn.resp(conn, 200, JSON.encode!(document))
+    end)
+
+    assert {:error, error} = Authorization.discover(ctx.url, ctx.opts)
+    assert error.reason == :pkce_not_supported
+    assert error.data.code_challenge_methods_supported == nil
+  end
+
+  test "refuses authorization servers that do not support S256", ctx do
+    resource(ctx, "/.well-known/oauth-protected-resource/mcp")
+    issuer(ctx, "/.well-known/oauth-authorization-server/tenant", %{"code_challenge_methods_supported" => ["plain"]})
+    assert {:error, %{reason: :pkce_not_supported}} = Authorization.discover(ctx.url, ctx.opts)
+  end
+
+  test "exposes the registration options the authorization server advertises", ctx do
+    resource(ctx, "/.well-known/oauth-protected-resource/mcp")
+
+    issuer(ctx, "/.well-known/oauth-authorization-server/tenant", %{
+      "registration_endpoint" => ctx.origin <> "/register",
+      "client_id_metadata_document_supported" => true,
+      "authorization_response_iss_parameter_supported" => true
+    })
+
+    assert {:ok, metadata} = Authorization.discover(ctx.url, ctx.opts)
+    assert metadata.registration_endpoint == ctx.origin <> "/register"
+    assert metadata.client_id_metadata_document_supported
+    assert metadata.authorization_response_iss_parameter_supported
+  end
+
   test "requires explicit selection when multiple authorization servers are advertised", ctx do
     servers = [ctx.origin <> "/tenant", "https://another.example"]
     resource(ctx, "/.well-known/oauth-protected-resource/mcp", %{"authorization_servers" => servers})
