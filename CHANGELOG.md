@@ -2,6 +2,32 @@
 
 All notable changes to this project are documented in this file.
 
+## [2.3.0](https://github.com/zoedsoupe/anubis-mcp/compare/v2.2.0...v2.3.0) (2026-12-26)
+
+
+### Features
+
+* **server:** let servers declare extension request methods ([#349](https://github.com/zoedsoupe/anubis-mcp/issues/349)) ([c03c9ce](https://github.com/zoedsoupe/anubis-mcp/commit/c03c9ceae4be3f491240703b1e48209f2ae2be13))
+
+
+### Bug Fixes
+
+* **server:** stream session tool POSTs and allow opt-in concurrent waits ([#357](https://github.com/zoedsoupe/anubis-mcp/issues/357)) ([1c5790e](https://github.com/zoedsoupe/anubis-mcp/commit/1c5790e0d4d0998a60bfc7363a4fb52cb460c132))
+* **stdio:** drop the invalid {:hide, true} port option on Windows ([#337](https://github.com/zoedsoupe/anubis-mcp/issues/337)) ([9fc16d9](https://github.com/zoedsoupe/anubis-mcp/commit/9fc16d9a22a4c55fe260793d92617052245ff68c))
+* **streamable-http:** end the session when the client shuts down ([#355](https://github.com/zoedsoupe/anubis-mcp/issues/355)) ([8094a28](https://github.com/zoedsoupe/anubis-mcp/commit/8094a28eda3679090669f744f91dd8fb25fe4fdd))
+
+
+### Documentation
+
+* add protocol support matrix ([#347](https://github.com/zoedsoupe/anubis-mcp/issues/347)) ([9d858a0](https://github.com/zoedsoupe/anubis-mcp/commit/9d858a00fa398e00a2bb6477e1589df29d3db422)), closes [#342](https://github.com/zoedsoupe/anubis-mcp/issues/342)
+* **sponsors:** add GitHub Sponsors section and perks ([6ee766d](https://github.com/zoedsoupe/anubis-mcp/commit/6ee766dd6020b9b9f0c97a37420416f9f2193828))
+
+
+### Miscellaneous Chores
+
+* **nix:** migrate dev shell to beam-overlay ([a7a2462](https://github.com/zoedsoupe/anubis-mcp/commit/a7a2462db2bea48b45ee45a7b9295011c70e28fb))
+* update contact email ([7e447e0](https://github.com/zoedsoupe/anubis-mcp/commit/7e447e07cd49046a2e953557ae880fac3a4a25e5))
+
 ## [2.2.0](https://github.com/zoedsoupe/anubis-mcp/compare/v2.1.0...v2.2.0) (2026-10-19)
 
 
