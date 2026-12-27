@@ -1324,6 +1324,19 @@ defmodule Anubis.Client do
     {:stop, :normal, state}
   end
 
+  def handle_cast({:send_failed, request_id, reason}, state) do
+    error = Error.transport(:send_failure, %{original_reason: reason})
+
+    case State.remove_request(state, request_id) do
+      {nil, state} ->
+        {:noreply, state}
+
+      {request, state} ->
+        GenServer.reply(request.from, {:error, error})
+        {:noreply, state}
+    end
+  end
+
   def handle_cast(:session_expired, state) do
     Logging.client_event("session_expired", %{}, level: :warning)
     {:noreply, state}

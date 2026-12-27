@@ -55,6 +55,11 @@ defmodule StubClient do
 
   def handle_info(:initialize, state), do: {:noreply, state}
 
+  def handle_info({:send_failed, request_id, reason}, %{subscriber: sub} = state) do
+    if sub, do: send(sub, {:stub_client_send_failed, request_id, reason})
+    {:noreply, state}
+  end
+
   def handle_info({:response, data}, %{messages: messages, subscriber: sub} = state) do
     if sub, do: send(sub, {:stub_client_response, data})
     {:noreply, %{state | messages: [data | messages]}}

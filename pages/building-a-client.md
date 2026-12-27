@@ -159,6 +159,14 @@ Anubis.Client.call_tool(client, "analyze_dataset", params,
 
 The callback runs each time the server reports progress for that token.
 
+## Concurrent requests
+
+Over Streamable HTTP, one slow request doesn't hold up the others. The client sends the handshake first and waits for the server's answer. After the handshake, the transport posts each request from its own task, so a tool call that takes a minute doesn't delay a `list_tools` call made in the meantime. Each request still ends at its own `timeout:`.
+
+If a post fails, for example because the server answers `500` or the connection drops, only the caller of that request gets `{:error, %Anubis.MCP.Error{reason: :send_failure}}`. The other requests and the client keep running.
+
+The STDIO transport writes each request to the server's standard input as before.
+
 ## Multiple connections
 
 Each client owns exactly one connection, so connecting to several servers means starting several clients:
@@ -198,7 +206,7 @@ def connect(user_id, url) do
 end
 ```
 
-Atom names derive a transport name automatically. With `:via` names you must provide `transport_name:` yourself, as above. All client functions accept the name or the PID returned by `start_child/2`.
+Atom names derive a transport name automatically. With `:via` names you must provide `transport_name:` yourself, as above. The client also starts a `Task.Supervisor` for the transport's requests, and names it after the transport: `MyApp.FilesClient.Transport.TaskSupervisor` for an atom name, or `{:via, Registry, {MyApp.MCPRegistry, {{user_id, :transport}, :task_supervisor}}}` for the `:via` name above. All client functions accept the name or the PID returned by `start_child/2`.
 
 ## Client capabilities
 

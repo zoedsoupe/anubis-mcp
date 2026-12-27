@@ -11,8 +11,12 @@ defmodule Anubis.Transport.StreamableHTTP do
       {:ok, transport} = Anubis.Transport.StreamableHTTP.start_link(
         client: client_pid,
         base_url: "http://localhost:8000",
-        mcp_path: "/mcp"
+        mcp_path: "/mcp",
+        task_supervisor: MyApp.MCPTasks
       )
+
+  `MyApp.MCPTasks` is a `Task.Supervisor` that you start before the transport, for
+  example as `{Task.Supervisor, name: MyApp.MCPTasks}` in the same supervisor.
 
       # Send a message
       :ok = Anubis.Transport.StreamableHTTP.send_message(transport, encoded_message)
@@ -24,6 +28,24 @@ defmodule Anubis.Transport.StreamableHTTP do
   - Includes session ID in subsequent requests
   - Maintains session state throughout the connection lifecycle
   - Handles session expiration (404 responses) by reinitializing
+
+  ## Concurrent Requests
+
+  The transport sends the `initialize` and `server/discover` handshake requests one at a
+  time, and answers the send once the server has replied. Every other request goes out on
+  its own when it can't depend on an earlier answer:
+
+  1. A request that carries the protocol version in its `_meta` needs no session, so the
+     transport posts it from its own task right away.
+  2. Any other request waits until the server has answered `initialize`, so that the
+     session ID and the protocol version are on it. After that, the transport posts it
+     from its own task too.
+
+  A request posted from its own task answers the send with `:ok` as soon as the task
+  starts, so one slow request never holds up another. The response reaches the client
+  like any other response. If the post fails or the task crashes, the transport casts
+  `{:send_failed, request_id, reason}` to the client. The tasks run under the
+  `:task_supervisor`.
 
   ## Response Handling
 
@@ -146,6 +168,7 @@ defmodule Anubis.Transport.StreamableHTTP do
   - `:http_options` - The underlying HTTP client options.
   - `:enable_sse` - Whether to establish a GET connection for server-initiated messages (default false).
   - `:finch_name` - The name of the `Finch` pool to use for requests (default `Anubis.Finch`). You must start this pool yourself.
+  - `:task_supervisor` - The name of the `Task.Supervisor` that posts requests. `Anubis.Client` starts one for its transport. If you leave it out, the transport starts its own linked `Task.Supervisor` and logs a deprecation warning, because a later major version will require it.
   """
   @type option ::
           {:name, GenServer.name()}
@@ -157,6 +180,7 @@ defmodule Anubis.Transport.StreamableHTTP do
           | {:http_options, Finch.request_opts()}
           | {:enable_sse, boolean()}
           | {:finch_name, Finch.name()}
+          | {:task_supervisor, GenServer.name()}
           | GenServer.option()
 
   defschema(:options_schema, %{
@@ -168,7 +192,8 @@ defmodule Anubis.Transport.StreamableHTTP do
     transport_opts: {:any, {:default, []}},
     http_options: {:any, {:default, []}},
     enable_sse: {:boolean, {:default, false}},
-    finch_name: {:atom, {:default, Anubis.Finch}}
+    finch_name: {:atom, {:default, Anubis.Finch}},
+    task_supervisor: {:custom, &Anubis.genserver_name/1}
   })
 
   @impl Transport
@@ -210,7 +235,8 @@ defmodule Anubis.Transport.StreamableHTTP do
       finch_name: opts.finch_name,
       sse_task: nil,
       last_event_id: nil,
-      active_request: nil
+      task_supervisor: start_task_supervisor(opts),
+      posts: %{}
     }
 
     emit_telemetry(:init, state)
@@ -226,7 +252,7 @@ defmodule Anubis.Transport.StreamableHTTP do
   end
 
   @impl GenServer
-  def handle_call({:send, message, timeout}, from, state) do
+  def handle_call({:send, message, timeout}, _from, state) do
     emit_telemetry(:send, state, %{message_size: byte_size(message)})
 
     Logging.transport_event("sending_http_request", %{
@@ -235,26 +261,9 @@ defmodule Anubis.Transport.StreamableHTTP do
       timeout: timeout
     })
 
-    new_state = %{state | active_request: from}
-
-    case send_http_request(new_state, message, timeout) do
-      {:ok, response} ->
-        Logging.transport_event("got_http_response", %{status: response.status})
-        handle_response(response, new_state)
-
-      {:error, {:authorization_required, _challenge}} = error ->
-        {:reply, error, %{state | active_request: nil}}
-
-      {:error, {:http_error, 404, _body}} when not is_nil(state.session_id) ->
-        Logging.transport_event("session_expired", %{session_id: state.session_id})
-        GenServer.cast(state.client, :session_expired)
-        {:reply, {:error, :session_expired}, %{state | session_id: nil}}
-
-      {:error, reason} ->
-        Logging.transport_event("http_request_error", %{reason: inspect(reason)}, level: :error)
-
-        log_error(reason)
-        {:reply, {:error, reason}, state}
+    case classify_send(message, state) do
+      {:concurrent, request_id} -> post_concurrently(state, message, timeout, request_id)
+      :serial -> post_serially(state, message, timeout)
     end
   end
 
@@ -264,19 +273,32 @@ defmodule Anubis.Transport.StreamableHTTP do
   end
 
   @impl GenServer
+  def handle_info({ref, result}, state) when is_map_key(state.posts, ref) do
+    Process.demonitor(ref, [:flush])
+    {request_id, posts} = Map.pop(state.posts, ref)
+    {reply, new_state} = parse_response(result, %{state | posts: posts})
+    report_post_failure(reply, request_id, new_state.client)
+    {:noreply, new_state}
+  end
+
+  @impl GenServer
+  def handle_info({:DOWN, ref, :process, _pid, reason}, state) when is_map_key(state.posts, ref) do
+    {request_id, posts} = Map.pop(state.posts, ref)
+    details = %{reason: inspect(reason)}
+    Logging.transport_event("http_request_crashed", details, level: :error)
+    report_post_failure({:error, {:request_crashed, reason}}, request_id, state.client)
+    {:noreply, %{state | posts: posts}}
+  end
+
+  @impl GenServer
+  def handle_info({:EXIT, pid, reason}, %{task_supervisor: pid} = state) do
+    Logging.transport_event("task_supervisor_down", %{reason: reason}, level: :error)
+    {:stop, reason, state}
+  end
+
+  @impl GenServer
   def handle_info({:sse_event, event}, state) do
     {:noreply, handle_sse_event(event, state)}
-  end
-
-  @impl GenServer
-  def handle_info({:sse_response_event, event}, state) do
-    {:noreply, handle_sse_event(event, state)}
-  end
-
-  @impl GenServer
-  def handle_info(:sse_response_complete, state) do
-    if state.active_request, do: GenServer.reply(state.active_request, :ok)
-    {:noreply, %{state | active_request: nil}}
   end
 
   @impl GenServer
@@ -313,7 +335,7 @@ defmodule Anubis.Transport.StreamableHTTP do
 
   # Private functions
 
-  defp send_http_request(state, message, timeout) do
+  defp prepare_post(state, message, timeout) do
     # Per the MCP Streamable HTTP spec, every POST MUST advertise both
     # application/json and text/event-stream so the server may reply with either
     # a single JSON response or an SSE stream. This includes the initialize
@@ -344,9 +366,14 @@ defmodule Anubis.Transport.StreamableHTTP do
     })
 
     request = HTTP.build(:post, url, headers, message)
+    finch_name = state.finch_name
 
+    fn -> post(request, url, finch_name, options) end
+  end
+
+  defp post(request, url, finch_name, options) do
     request
-    |> HTTP.follow_redirect(state.finch_name, options)
+    |> HTTP.follow_redirect(finch_name, options)
     |> case do
       {:ok, %{status: status} = response} when status in 200..299 ->
         {:ok, response}
@@ -370,6 +397,61 @@ defmodule Anubis.Transport.StreamableHTTP do
     end
   end
 
+  defp start_task_supervisor(%{task_supervisor: task_supervisor}), do: task_supervisor
+
+  defp start_task_supervisor(_opts) do
+    details = %{deprecation: "starting without :task_supervisor is deprecated, pass the name of a Task.Supervisor"}
+    Logging.transport_event("task_supervisor_missing", details, level: :warning)
+    {:ok, task_supervisor} = Task.Supervisor.start_link()
+    task_supervisor
+  end
+
+  defp post_concurrently(state, message, timeout, request_id) do
+    send_post = prepare_post(state, message, timeout)
+    task = Task.Supervisor.async_nolink(state.task_supervisor, send_post)
+    posts = Map.put(state.posts, task.ref, request_id)
+    {:reply, :ok, %{state | posts: posts}}
+  end
+
+  defp post_serially(state, message, timeout) do
+    send_post = prepare_post(state, message, timeout)
+    result = send_post.()
+    {reply, new_state} = parse_response(result, state)
+
+    {:reply, reply, new_state}
+  end
+
+  defp report_post_failure(:ok, _request_id, _client), do: :ok
+
+  defp report_post_failure({:error, reason}, request_id, client) do
+    GenServer.cast(client, {:send_failed, request_id, reason})
+  end
+
+  defp parse_response({:ok, response}, state) do
+    Logging.transport_event("got_http_response", %{status: response.status})
+    handle_response(response, state)
+  end
+
+  defp parse_response({:error, {:authorization_required, _challenge}} = error, state), do: {error, state}
+
+  defp parse_response({:error, {:http_error, 404, _body} = reason}, %{session_id: nil} = state),
+    do: log_request_error(reason, state)
+
+  defp parse_response({:error, {:http_error, 404, _body}}, state) do
+    Logging.transport_event("session_expired", %{session_id: state.session_id})
+    GenServer.cast(state.client, :session_expired)
+    {{:error, :session_expired}, %{state | session_id: nil}}
+  end
+
+  defp parse_response({:error, reason}, state), do: log_request_error(reason, state)
+
+  defp log_request_error(reason, state) do
+    details = %{reason: inspect(reason)}
+    Logging.transport_event("http_request_error", details, level: :error)
+    log_error(reason)
+    {{:error, reason}, state}
+  end
+
   defp handle_response(%{headers: headers, body: body, status: status}, state) do
     new_state =
       state
@@ -385,18 +467,17 @@ defmodule Anubis.Transport.StreamableHTTP do
 
     case {status, get_content_type(headers)} do
       {202, _} ->
-        {:reply, :ok, %{new_state | active_request: nil}}
+        {:ok, new_state}
 
       {_, "application/json"} ->
-        new_state = forward_to_client(body, new_state)
-        {:reply, :ok, %{new_state | active_request: nil}}
+        forwarded_state = forward_to_client(body, new_state)
+        {:ok, forwarded_state}
 
       {_, "text/event-stream"} ->
-        stream_sse_response(body, new_state)
-        {:noreply, new_state}
+        forward_sse_response(body, new_state)
 
       {_, content_type} ->
-        {:reply, {:error, {:unsupported_content_type, content_type}}, %{new_state | active_request: nil}}
+        {{:error, {:unsupported_content_type, content_type}}, new_state}
     end
   end
 
@@ -422,25 +503,17 @@ defmodule Anubis.Transport.StreamableHTTP do
 
   defp maybe_store_protocol_version(state, _message), do: state
 
-  defp stream_sse_response(body, state) do
-    parent = self()
-
-    Task.start(fn ->
+  defp forward_sse_response(body, state) do
+    new_state =
       body
       |> SSE.Parser.run()
-      |> Enum.each(fn event ->
-        send(parent, {:sse_response_event, event})
-      end)
+      |> Enum.reduce(state, &handle_sse_event/2)
 
-      send(parent, :sse_response_complete)
-    end)
+    {:ok, new_state}
   rescue
     e ->
       Logging.transport_event("sse_parse_error", %{error: e}, level: :warning)
-
-      if state.active_request do
-        GenServer.reply(state.active_request, {:error, :sse_parse_error})
-      end
+      {{:error, :sse_parse_error}, state}
   end
 
   defp handle_sse_event({:error, :halted}, state) do
@@ -470,6 +543,7 @@ defmodule Anubis.Transport.StreamableHTTP do
   # A message without the stateless _meta version is legacy and gets nothing
   # here, so the learned MCP-Protocol-Version (from initialize) still applies.
   @protocol_version_key Anubis.Protocol.Schema.protocol_version_key()
+  @handshake_methods ["initialize", "server/discover"]
 
   defp stateless_headers(message) do
     case JSON.decode(message) do
@@ -481,6 +555,23 @@ defmodule Anubis.Transport.StreamableHTTP do
         %{}
     end
   end
+
+  defp classify_send(message, state) do
+    message
+    |> JSON.decode()
+    |> classify_decoded_message(state)
+  end
+
+  defp classify_decoded_message({:ok, %{"method" => method}}, _state) when method in @handshake_methods, do: :serial
+
+  defp classify_decoded_message({:ok, %{"id" => id, "params" => %{"_meta" => %{@protocol_version_key => _}}}}, _state),
+    do: {:concurrent, id}
+
+  defp classify_decoded_message({:ok, %{"id" => _id, "method" => _method}}, %{protocol_version: nil}), do: :serial
+
+  defp classify_decoded_message({:ok, %{"id" => id, "method" => _method}}, _state), do: {:concurrent, id}
+
+  defp classify_decoded_message(_decoded, _state), do: :serial
 
   # The server compares Mcp-Name against params.name for tools/call and
   # prompts/get, and params.uri for resources/read.
