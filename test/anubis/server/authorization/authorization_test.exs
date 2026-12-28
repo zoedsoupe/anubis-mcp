@@ -113,24 +113,47 @@ defmodule Anubis.Server.AuthorizationTest do
           authorization_servers: ["https://auth.example.com"],
           resource: "https://api.example.com",
           realm: "mcp",
+          scopes_supported: ["tools:read", "tools:write"],
           validator: {MockTokenValidator, []}
         )
 
       {:ok, config: config}
     end
 
-    test "builds 401 header with resource_metadata URL", %{config: config} do
+    test "builds 401 header with resource_metadata URL and supported scopes", %{config: config} do
       header = Authorization.build_www_authenticate(config, :unauthorized)
 
       assert header =~ ~s(Bearer realm="mcp")
       assert header =~ ~s(resource_metadata="https://api.example.com/.well-known/oauth-protected-resource")
+      assert header =~ ~s(scope="tools:read tools:write")
     end
 
-    test "builds 403 header with insufficient_scope", %{config: config} do
+    test "builds 403 header with insufficient_scope, resource_metadata, and required scope", %{config: config} do
       header = Authorization.build_www_authenticate(config, {:insufficient_scope, "tools:write"})
 
+      assert header =~ ~s(Bearer realm="mcp")
+      assert header =~ ~s(resource_metadata="https://api.example.com/.well-known/oauth-protected-resource")
       assert header =~ ~s(error="insufficient_scope")
       assert header =~ ~s(scope="tools:write")
+    end
+
+    test "joins a list of required scopes for insufficient_scope", %{config: config} do
+      header = Authorization.build_www_authenticate(config, {:insufficient_scope, ["tools:read", "tools:write"]})
+
+      assert header =~ ~s(scope="tools:read tools:write")
+    end
+
+    test "omits an empty scope and escapes quoted-string values", %{config: config} do
+      header =
+        Authorization.build_www_authenticate(
+          %{config | realm: "real\"m\\x\r\n", scopes_supported: []},
+          {:insufficient_scope, ["scope\"one", "scope\\two"]}
+        )
+
+      assert header =~ ~S|realm="real\"m\\x"|
+      assert header =~ ~S|scope="scope\"one scope\\two"|
+      refute header =~ "\r"
+      refute header =~ "\n"
     end
   end
 

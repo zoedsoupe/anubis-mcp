@@ -129,6 +129,7 @@ defmodule Anubis.Server.Authorization.PlugIntegrationTest do
       assert [www_auth] = get_resp_header(conn, "www-authenticate")
       assert www_auth =~ ~s(Bearer realm="mcp")
       assert www_auth =~ "resource_metadata="
+      assert www_auth =~ ~s(scope="tools:read tools:write")
     end
 
     test "returns 401 when token is invalid" do

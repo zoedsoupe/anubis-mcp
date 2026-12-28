@@ -84,6 +84,19 @@ The plug accepts a few options besides `server`:
 - `:session_header` renames the session id header, which defaults to `mcp-session-id`.
 - `:request_timeout` bounds each request, defaulting to 30 seconds.
 - `:subscriber_metadata` takes a function from `Plug.Conn` to a map, letting you tag SSE subscribers with data derived from the request, such as a tenant id.
+- `:allowed_origins` controls which `Origin` request headers are accepted. It defaults to `[:loopback]`, allowing loopback origins (`localhost`, `127.0.0.0/8` and `::1`) on any port. Production browser clients must be listed explicitly:
+
+  ```elixir
+  forward "/mcp", Anubis.Server.Transport.StreamableHTTP.Plug,
+    server: MyApp.Server,
+    allowed_origins: ["https://app.example.com", "https://admin.example.com:8443"]
+  ```
+
+  Requests without an `Origin` header are allowed for non-browser clients. A present invalid, `null`, malformed, repeated or disallowed origin receives `403 Forbidden` before the request is dispatched. Origin validation does not add CORS response headers; configure those separately if browsers call the endpoint cross-origin.
+
+  `:same_origin` is available as an explicit opt-in, alone or alongside explicit origins, but it is not the default because a request Host and Origin can both be attacker-controlled during DNS rebinding. Only enable it when the plug receives a trusted scheme, Host and port, and prefer explicit origin allowlists.
+
+  Deployments behind a TLS-terminating proxy must ensure the plug sees the external scheme, host and port (for example with `Plug.RewriteOn` or your proxy's forwarded headers), or list the browser origins explicitly.
 
 ### Sessions
 
