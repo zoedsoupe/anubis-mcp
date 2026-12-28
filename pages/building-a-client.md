@@ -159,6 +159,14 @@ Anubis.Client.call_tool(client, "analyze_dataset", params,
 
 The callback runs each time the server reports progress for that token.
 
+## Concurrent requests
+
+Over Streamable HTTP, one slow request doesn't hold up the others. The client sends the handshake first and waits for the server's answer. After the handshake, the transport posts each request from its own task, so a tool call that takes a minute doesn't delay a `list_tools` call made in the meantime. Each request still ends at its own `timeout:`.
+
+If a post fails, for example because the server answers `500` or the connection drops, only the caller of that request gets `{:error, %Anubis.MCP.Error{reason: :send_failure}}`. The other requests and the client keep running.
+
+The STDIO transport writes each request to the server's standard input as before.
+
 ## Multiple connections
 
 Each client owns exactly one connection, so connecting to several servers means starting several clients:

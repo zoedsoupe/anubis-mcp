@@ -1,14 +1,17 @@
 defmodule Anubis.Transport.StreamableHTTPTest do
   use ExUnit.Case, async: false
 
+  alias Anubis.Client.Stateless
   alias Anubis.MCP.Message
   alias Anubis.Protocol.V2026_07_28
   alias Anubis.Transport.StreamableHTTP
 
   @moduletag capture_log: true
   @test_http_opts [max_reconnections: 0]
+  @tasks __MODULE__.Tasks
 
   setup do
+    start_supervised!({Task.Supervisor, name: @tasks})
     bypass = Bypass.open()
     Process.group_leader(self(), self())
 
@@ -50,7 +53,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           client: stub_client,
           base_url: server_url,
           mcp_path: "/mcp",
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       assert Process.alive?(transport)
@@ -71,7 +75,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
         StreamableHTTP.start_link(
           client: stub_client,
           base_url: server_url,
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       _state = :sys.get_state(transport)
@@ -100,7 +105,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           client: stub_client,
           base_url: server_url,
           mcp_path: "/mcp",
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       {:ok, ping_message} =
@@ -132,7 +138,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           client: stub_client,
           base_url: server_url,
           mcp_path: "/mcp",
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       notification = ~s|{"jsonrpc":"2.0","method":"notifications/initialized"}|
@@ -160,7 +167,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           client: stub_client,
           base_url: server_url,
           mcp_path: "/mcp",
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       {:ok, ping_message} =
@@ -188,7 +196,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           client: stub_client,
           base_url: server_url,
           mcp_path: "/mcp",
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       assert {:error, {:http_error, 500, "Internal Server Error"}} =
@@ -208,7 +217,7 @@ defmodule Anubis.Transport.StreamableHTTPTest do
       end)
 
       client = start_supervised!(StubClient)
-      transport = start_supervised!({StreamableHTTP, client: client, base_url: server_url})
+      transport = start_supervised!({StreamableHTTP, client: client, base_url: server_url, task_supervisor: @tasks})
 
       assert {:error, {:authorization_required, challenge}} =
                StreamableHTTP.send_message(transport, "test", timeout: 5000)
@@ -231,7 +240,7 @@ defmodule Anubis.Transport.StreamableHTTPTest do
       end)
 
       client = start_supervised!(StubClient)
-      transport = start_supervised!({StreamableHTTP, client: client, base_url: server_url})
+      transport = start_supervised!({StreamableHTTP, client: client, base_url: server_url, task_supervisor: @tasks})
 
       assert {:error, {:authorization_required, challenge}} =
                StreamableHTTP.send_message(transport, "test", timeout: 5000)
@@ -254,7 +263,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           client: stub_client,
           base_url: server_url,
           mcp_path: "/mcp",
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       assert {:error, {:unsupported_content_type, "text/html"}} =
@@ -290,7 +300,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           client: stub_client,
           base_url: server_url,
           mcp_path: "/mcp",
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       {:ok, ping_message} =
@@ -340,7 +351,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           client: stub_client,
           base_url: server_url,
           mcp_path: "/mcp",
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       {:ok, first_message} =
@@ -402,7 +414,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           base_url: server_url,
           mcp_path: "/mcp",
           enable_sse: true,
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       :ok = StubClient.subscribe()
@@ -461,7 +474,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           client: stub_client,
           base_url: server_url,
           mcp_path: "/mcp",
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       {:ok, init_message} =
@@ -492,6 +506,371 @@ defmodule Anubis.Transport.StreamableHTTPTest do
     end
   end
 
+  @slow 300
+
+  describe "concurrent requests" do
+    setup %{bypass: bypass} do
+      {:ok, stub_client} = StubClient.start_link()
+
+      Bypass.stub(bypass, "POST", "/mcp", fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        {:ok, %{"id" => id, "method" => method}} = JSON.decode(body)
+        respond_to_request(conn, id, method)
+      end)
+
+      {:ok, transport} =
+        StreamableHTTP.start_link(
+          client: stub_client,
+          base_url: "http://localhost:#{bypass.port}",
+          mcp_path: "/mcp",
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
+        )
+
+      {:ok, transport: transport}
+    end
+
+    test "after initialize, a slow request holds up no other", %{transport: transport} do
+      assert :ok = send_initialize(transport)
+      StubClient.subscribe()
+
+      {elapsed, ids} =
+        :timer.tc(fn ->
+          Enum.each(["slow-1", "slow-2", "slow-3"], &send_request(transport, &1))
+          await_response_ids(3)
+        end)
+
+      assert Enum.sort(ids) == ["slow-1", "slow-2", "slow-3"]
+      assert System.convert_time_unit(elapsed, :microsecond, :millisecond) < 2 * @slow
+      assert :sys.get_state(transport).posts == %{}
+
+      shutdown_transport(transport)
+      StubClient.clear_messages()
+    end
+
+    test "before initialize, requests go one at a time", %{transport: transport} do
+      {elapsed, _replies} =
+        :timer.tc(fn ->
+          ["slow-1", "slow-2"]
+          |> Enum.map(fn id -> Task.async(fn -> send_request(transport, id) end) end)
+          |> Task.await_many(5000)
+        end)
+
+      assert System.convert_time_unit(elapsed, :microsecond, :millisecond) >= 2 * @slow
+
+      shutdown_transport(transport)
+      StubClient.clear_messages()
+    end
+
+    test "a stateless request never waits for initialize", %{transport: transport} do
+      StubClient.subscribe()
+
+      {elapsed, ids} =
+        :timer.tc(fn ->
+          Enum.each(["slow-1", "slow-2", "slow-3"], &send_stateless_request(transport, &1))
+          await_response_ids(3)
+        end)
+
+      assert Enum.sort(ids) == ["slow-1", "slow-2", "slow-3"]
+      assert System.convert_time_unit(elapsed, :microsecond, :millisecond) < 2 * @slow
+
+      shutdown_transport(transport)
+      StubClient.clear_messages()
+    end
+
+    test "a handshake request waits for its answer", %{transport: transport} do
+      assert :ok = send_initialize(transport)
+
+      {elapsed, :ok} = :timer.tc(fn -> send_stateless_request(transport, "slow-1", "server/discover") end)
+
+      assert System.convert_time_unit(elapsed, :microsecond, :millisecond) >= @slow
+
+      shutdown_transport(transport)
+      StubClient.clear_messages()
+    end
+
+    test "a failed request reports its id to the client and holds up no other", %{transport: transport} do
+      assert :ok = send_initialize(transport)
+      StubClient.subscribe()
+
+      assert :ok = send_request(transport, "slow-1")
+      assert :ok = send_request(transport, "fail")
+
+      assert_receive {:stub_client_send_failed, "fail", {:http_error, 500, _body}}, 2 * @slow
+      assert ["slow-1"] = await_response_ids(1)
+
+      shutdown_transport(transport)
+      StubClient.clear_messages()
+    end
+  end
+
+  describe "without a task supervisor" do
+    setup %{bypass: bypass} do
+      Bypass.stub(bypass, "POST", "/mcp", fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        {:ok, %{"id" => id, "method" => method}} = JSON.decode(body)
+        respond_to_request(conn, id, method)
+      end)
+
+      {:ok, _stub_client} = StubClient.start_link()
+      Process.flag(:trap_exit, true)
+
+      {:ok, transport} =
+        StreamableHTTP.start_link(
+          client: StubClient,
+          base_url: "http://localhost:#{bypass.port}",
+          mcp_path: "/mcp",
+          transport_opts: @test_http_opts
+        )
+
+      {:ok, transport: transport}
+    end
+
+    test "the transport starts its own task supervisor and posts concurrently", %{transport: transport} do
+      assert :ok = send_initialize(transport)
+      StubClient.subscribe()
+
+      {elapsed, ids} =
+        :timer.tc(fn ->
+          Enum.each(["slow-1", "slow-2", "slow-3"], &send_request(transport, &1))
+          await_response_ids(3)
+        end)
+
+      assert Enum.sort(ids) == ["slow-1", "slow-2", "slow-3"]
+      assert System.convert_time_unit(elapsed, :microsecond, :millisecond) < 2 * @slow
+
+      shutdown_transport(transport)
+      StubClient.clear_messages()
+    end
+
+    test "the transport stops when its own task supervisor dies", %{transport: transport} do
+      monitor = Process.monitor(transport)
+      %{task_supervisor: task_supervisor} = :sys.get_state(transport)
+
+      Process.exit(task_supervisor, :kill)
+
+      assert_receive {:DOWN, ^monitor, :process, ^transport, :killed}, 1000
+      StubClient.clear_messages()
+    end
+  end
+
+  describe "a session that changes while posts are in flight" do
+    test "late answers from the old session reach the client but leave the new session alone", %{bypass: bypass} do
+      {:ok, sessions} = Agent.start_link(fn -> 0 end)
+
+      Bypass.stub(bypass, "POST", "/mcp", fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        {:ok, %{"id" => id}} = JSON.decode(body)
+        respond_in_session(conn, id, sessions)
+      end)
+
+      Bypass.stub(bypass, "DELETE", "/mcp", &Plug.Conn.resp(&1, 200, ""))
+
+      {:ok, _stub_client} = StubClient.start_link()
+
+      {:ok, transport} =
+        StreamableHTTP.start_link(
+          client: StubClient,
+          base_url: "http://localhost:#{bypass.port}",
+          mcp_path: "/mcp",
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
+        )
+
+      assert :ok = send_initialize(transport)
+      StubClient.subscribe()
+
+      assert :ok = send_request(transport, "slow-404")
+      assert :ok = send_request(transport, "slow-ok")
+      assert :ok = send_request(transport, "fast-404")
+      assert_receive {:stub_client_send_failed, "fast-404", :session_expired}, @slow
+
+      assert :ok = send_initialize(transport)
+      assert :sys.get_state(transport).session_id == "session-2"
+
+      assert_receive {:stub_client_send_failed, "slow-404", {:http_error, 404, _body}}, 2 * @slow
+      assert ["init", "slow-ok"] = await_response_ids(2)
+      assert :sys.get_state(transport).session_id == "session-2"
+
+      shutdown_transport(transport)
+      StubClient.clear_messages()
+    end
+  end
+
+  describe "a response that keeps streaming" do
+    test "ends at the request's timeout, and the post is cleared" do
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+      {:ok, port} = :inet.port(listener)
+      start_supervised!({Task, fn -> serve_keepalives(listener) end})
+      {:ok, _stub_client} = StubClient.start_link()
+
+      {:ok, transport} =
+        StreamableHTTP.start_link(
+          client: StubClient,
+          base_url: "http://localhost:#{port}",
+          mcp_path: "/mcp",
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
+        )
+
+      StubClient.subscribe()
+      message = encode_stateless_request("streaming")
+      started = System.monotonic_time(:millisecond)
+      assert :ok = StreamableHTTP.send_message(transport, message, timeout: @slow)
+
+      assert_receive {:stub_client_send_failed, "streaming", %Finch.TransportError{reason: :timeout}}, 4 * @slow
+      assert System.monotonic_time(:millisecond) - started >= @slow
+      assert :sys.get_state(transport).posts == %{}
+
+      shutdown_transport(transport)
+      StubClient.clear_messages()
+      :gen_tcp.close(listener)
+    end
+  end
+
+  describe "crashed posts" do
+    test "a crashed post reports its id to the client, and the transport lives on" do
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false])
+      {:ok, port} = :inet.port(listener)
+      {:ok, _stub_client} = StubClient.start_link()
+
+      {:ok, transport} =
+        StreamableHTTP.start_link(
+          client: StubClient,
+          base_url: "http://localhost:#{port}",
+          mcp_path: "/mcp",
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
+        )
+
+      StubClient.subscribe()
+      assert :ok = send_stateless_request(transport, "silent")
+
+      @tasks
+      |> Task.Supervisor.children()
+      |> Enum.each(&Process.exit(&1, :kill))
+
+      assert_receive {:stub_client_send_failed, "silent", {:request_crashed, :killed}}, 1000
+      assert :sys.get_state(transport).posts == %{}
+
+      shutdown_transport(transport)
+      StubClient.clear_messages()
+      :gen_tcp.close(listener)
+    end
+  end
+
+  defp respond_in_session(conn, "init", sessions) do
+    session = Agent.get_and_update(sessions, &{"session-#{&1 + 1}", &1 + 1})
+
+    conn
+    |> Plug.Conn.put_resp_header("mcp-session-id", session)
+    |> respond_to_request("init", "initialize")
+  end
+
+  defp respond_in_session(conn, "fast-404", _sessions), do: Plug.Conn.resp(conn, 404, "Not Found")
+
+  defp respond_in_session(conn, "slow-404", _sessions) do
+    Process.sleep(@slow)
+    Plug.Conn.resp(conn, 404, "Not Found")
+  end
+
+  defp respond_in_session(conn, "slow-ok", _sessions) do
+    [session] = Plug.Conn.get_req_header(conn, "mcp-session-id")
+    Process.sleep(@slow)
+
+    conn
+    |> Plug.Conn.put_resp_header("mcp-session-id", session)
+    |> respond_with_result("slow-ok", %{})
+  end
+
+  defp serve_keepalives(listener) do
+    {:ok, socket} = :gen_tcp.accept(listener)
+    {:ok, _request} = :gen_tcp.recv(socket, 0)
+    head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"
+    :ok = :gen_tcp.send(socket, head)
+    send_keepalives(socket)
+  end
+
+  defp send_keepalives(socket) do
+    Process.sleep(50)
+
+    keepalive = ": keepalive\n\n"
+    size = Integer.to_string(byte_size(keepalive), 16)
+
+    socket
+    |> :gen_tcp.send([size, "\r\n", keepalive, "\r\n"])
+    |> continue_keepalives(socket)
+  end
+
+  defp continue_keepalives(:ok, socket), do: send_keepalives(socket)
+  defp continue_keepalives({:error, _reason}, _socket), do: :ok
+
+  defp await_response_ids(count) do
+    Enum.map(1..count, fn _n ->
+      assert_receive {:stub_client_response, data}, 5000
+      {:ok, %{"id" => id}} = JSON.decode(data)
+      id
+    end)
+  end
+
+  defp encode_test_request("initialize", id) do
+    params = %{
+      "protocolVersion" => "2025-06-18",
+      "clientInfo" => %{"name" => "t", "version" => "1"},
+      "capabilities" => %{}
+    }
+
+    {:ok, message} = Message.encode_request(%{"method" => "initialize", "params" => params}, id)
+    message
+  end
+
+  defp encode_test_request(method, id) do
+    {:ok, message} = Message.encode_request(%{"method" => method, "params" => %{}}, id)
+    message
+  end
+
+  defp send_stateless_request(transport, id, method \\ "tools/list") do
+    message = encode_stateless_request(id, method)
+    StreamableHTTP.send_message(transport, message, timeout: 5000)
+  end
+
+  defp encode_stateless_request(id, method \\ "tools/list") do
+    version = "2026-07-28"
+    meta = Stateless.request_meta(version, %{}, %{"name" => "t", "version" => "1"})
+    params = %{"_meta" => meta}
+    request = %{"method" => method, "params" => params}
+    schema = Message.request_schema(V2026_07_28)
+    {:ok, message} = Message.encode_request(request, id, schema)
+    message
+  end
+
+  defp send_initialize(transport) do
+    message = encode_test_request("initialize", "init")
+    StreamableHTTP.send_message(transport, message, timeout: 5000)
+  end
+
+  defp send_request(transport, id) do
+    message = encode_test_request("ping", id)
+    StreamableHTTP.send_message(transport, message, timeout: 5000)
+  end
+
+  defp respond_to_request(conn, id, "initialize") do
+    respond_with_result(conn, id, %{"protocolVersion" => "2025-06-18", "serverInfo" => %{"name" => "t", "version" => "1"}})
+  end
+
+  defp respond_to_request(conn, "fail", _method), do: Plug.Conn.resp(conn, 500, "Internal Server Error")
+
+  defp respond_to_request(conn, "slow-" <> _n = id, _method) do
+    Process.sleep(@slow)
+    respond_with_result(conn, id, %{})
+  end
+
+  defp respond_with_result(conn, id, result) do
+    conn
+    |> Plug.Conn.put_resp_header("content-type", "application/json")
+    |> Plug.Conn.resp(200, JSON.encode!(%{"jsonrpc" => "2.0", "id" => id, "result" => result}))
+  end
+
   describe "headers and options" do
     test "passes custom headers to requests", %{bypass: bypass} do
       server_url = "http://localhost:#{bypass.port}"
@@ -516,7 +895,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           headers: %{
             "authorization" => "auth-token"
           },
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       {:ok, ping_message} =
@@ -564,7 +944,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           mcp_path: "/mcp",
           enable_sse: true,
           headers: %{"authorization" => "Bearer test-token"},
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       # Drive the first POST to establish the session
@@ -608,7 +989,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           base_url: server_url,
           mcp_path: "/mcp",
           headers: %{"authorization" => "Bearer test-token"},
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       # Drive a POST to establish the session, so shutdown issues a DELETE.
@@ -637,7 +1019,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           client: stub_client,
           base_url: server_url,
           mcp_path: custom_path,
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       state = :sys.get_state(transport)
@@ -671,7 +1054,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           client: stub_client,
           base_url: server_url,
           mcp_path: "/mcp",
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       {:ok, ping_message} =
@@ -702,7 +1086,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           client: stub_client,
           base_url: server_url,
           mcp_path: "/mcp",
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       {:ok, ping_message} =
@@ -727,7 +1112,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           client: stub_client,
           base_url: server_url,
           mcp_path: "/mcp",
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       assert {:error, _reason} =
@@ -757,7 +1143,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           base_url: server_url,
           mcp_path: "/mcp",
           enable_sse: false,
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       {:ok, ping_message} =
@@ -787,7 +1174,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           base_url: server_url,
           mcp_path: "/mcp",
           enable_sse: true,
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       state = :sys.get_state(transport)
@@ -849,7 +1237,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           base_url: server_url,
           mcp_path: "/mcp",
           enable_sse: true,
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       # First request - establishes session
@@ -883,7 +1272,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           client: stub_client,
           base_url: server_url,
           mcp_path: "/mcp",
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       assert Process.alive?(transport)
@@ -906,7 +1296,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
            client: stub_client,
            base_url: "http://localhost:#{bypass.port}",
            mcp_path: "/mcp",
-           transport_opts: @test_http_opts}
+           transport_opts: @test_http_opts,
+           task_supervisor: @tasks}
         )
 
       {:ok, ping} = Message.encode_request(%{"method" => "ping", "params" => %{}}, "1")
@@ -930,7 +1321,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           client: stub_client,
           base_url: "http://localhost:#{bypass.port}",
           mcp_path: "/mcp",
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       {:ok, ping} = Message.encode_request(%{"method" => "ping", "params" => %{}}, "1")
@@ -957,7 +1349,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           client: stub_client,
           base_url: "http://localhost:#{bypass.port}",
           mcp_path: "/mcp",
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       assert StubClient.connect_count() >= 1
@@ -990,7 +1383,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           client: stub_client,
           base_url: server_url,
           mcp_path: "/mcp",
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       stateless_schema = Message.request_schema(V2026_07_28)
@@ -1007,7 +1401,9 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           stateless_schema
         )
 
+      StubClient.subscribe()
       assert :ok = StreamableHTTP.send_message(transport, message, timeout: 5000)
+      assert_receive {:stub_client_response, _data}, 5000
 
       shutdown_transport(transport)
       StubClient.clear_messages()
@@ -1033,7 +1429,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           client: stub_client,
           base_url: server_url,
           mcp_path: "/mcp",
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       meta = %{
@@ -1051,7 +1448,9 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           Message.request_schema(V2026_07_28)
         )
 
+      StubClient.subscribe()
       assert :ok = StreamableHTTP.send_message(transport, message, timeout: 5000)
+      assert_receive {:stub_client_response, _data}, 5000
 
       shutdown_transport(transport)
       StubClient.clear_messages()
@@ -1086,7 +1485,8 @@ defmodule Anubis.Transport.StreamableHTTPTest do
           client: stub_client,
           base_url: server_url,
           mcp_path: "/mcp",
-          transport_opts: @test_http_opts
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
         )
 
       legacy_initialize = ~s|{"jsonrpc":"2.0","id":"1","method":"initialize","params":{}}\n|

@@ -601,6 +601,22 @@ defmodule Anubis.ClientTest do
       assert error.data.original_reason == :connection_closed
     end
 
+    test "a send the transport reports failed answers its caller alone", %{client: client} do
+      failing = Task.async(fn -> Anubis.Client.ping(client) end)
+      failing_id = get_request_id(client, "ping")
+
+      waiting = Task.async(fn -> Anubis.Client.ping(client) end)
+      waiting_id = get_request_id(client, "ping")
+
+      GenServer.cast(client, {:send_failed, failing_id, {:http_error, 500, "Internal Server Error"}})
+
+      assert {:error, %Error{reason: :send_failure, data: %{original_reason: {:http_error, 500, _body}}}} =
+               Task.await(failing)
+
+      send_response(client, ping_response(waiting_id))
+      assert :pong = Task.await(waiting)
+    end
+
     test "session_expired cast does not crash the client", %{client: client} do
       GenServer.cast(client, :session_expired)
       _ = :sys.get_state(client)
