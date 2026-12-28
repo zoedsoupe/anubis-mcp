@@ -37,6 +37,7 @@ if Code.ensure_loaded?(Plug) do
     alias Anubis.MCP.Error
     alias Anubis.Server.Transport.Session
     alias Anubis.Server.Transport.StreamableHTTP
+    alias Anubis.Server.Transport.StreamableHTTP.RequestDispatch
     alias Anubis.SSE.Streaming
 
     @log_level_key "io.modelcontextprotocol/logLevel"
@@ -77,7 +78,9 @@ if Code.ensure_loaded?(Plug) do
     defp dispatch(session, message, context, opts) do
       Session.dispatch_request(session, message, context, timeout: opts.timeout)
     catch
-      :exit, reason -> {:exit, reason}
+      :exit, reason ->
+        RequestDispatch.cancel_if_timeout(session, message, context, reason)
+        {:exit, reason}
     end
 
     defp scoped_methods(message) do
