@@ -643,23 +643,6 @@ defmodule Anubis.Transport.StreamableHTTPTest do
       StubClient.clear_messages()
     end
 
-    test "starting without a task supervisor logs a deprecation", %{bypass: bypass} do
-      start = fn ->
-        {:ok, transport} =
-          StreamableHTTP.start_link(
-            name: __MODULE__.Unsupervised,
-            client: StubClient,
-            base_url: "http://localhost:#{bypass.port}",
-            transport_opts: @test_http_opts
-          )
-
-        shutdown_transport(transport)
-      end
-
-      assert ExUnit.CaptureLog.capture_log(start) =~ "task_supervisor_missing"
-      StubClient.clear_messages()
-    end
-
     test "the transport stops when its own task supervisor dies", %{transport: transport} do
       monitor = Process.monitor(transport)
       %{task_supervisor: task_supervisor} = :sys.get_state(transport)
@@ -667,6 +650,49 @@ defmodule Anubis.Transport.StreamableHTTPTest do
       Process.exit(task_supervisor, :kill)
 
       assert_receive {:DOWN, ^monitor, :process, ^transport, :killed}, 1000
+      StubClient.clear_messages()
+    end
+  end
+
+  describe "a session that changes while posts are in flight" do
+    test "late answers from the old session reach the client but leave the new session alone", %{bypass: bypass} do
+      {:ok, sessions} = Agent.start_link(fn -> 0 end)
+
+      Bypass.stub(bypass, "POST", "/mcp", fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        {:ok, %{"id" => id}} = JSON.decode(body)
+        respond_in_session(conn, id, sessions)
+      end)
+
+      Bypass.stub(bypass, "DELETE", "/mcp", &Plug.Conn.resp(&1, 200, ""))
+
+      {:ok, _stub_client} = StubClient.start_link()
+
+      {:ok, transport} =
+        StreamableHTTP.start_link(
+          client: StubClient,
+          base_url: "http://localhost:#{bypass.port}",
+          mcp_path: "/mcp",
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
+        )
+
+      assert :ok = send_initialize(transport)
+      StubClient.subscribe()
+
+      assert :ok = send_request(transport, "slow-404")
+      assert :ok = send_request(transport, "slow-ok")
+      assert :ok = send_request(transport, "fast-404")
+      assert_receive {:stub_client_send_failed, "fast-404", :session_expired}, @slow
+
+      assert :ok = send_initialize(transport)
+      assert :sys.get_state(transport).session_id == "session-2"
+
+      assert_receive {:stub_client_send_failed, "slow-404", {:http_error, 404, _body}}, 2 * @slow
+      assert ["init", "slow-ok"] = await_response_ids(2)
+      assert :sys.get_state(transport).session_id == "session-2"
+
+      shutdown_transport(transport)
       StubClient.clear_messages()
     end
   end
@@ -700,6 +726,30 @@ defmodule Anubis.Transport.StreamableHTTPTest do
       StubClient.clear_messages()
       :gen_tcp.close(listener)
     end
+  end
+
+  defp respond_in_session(conn, "init", sessions) do
+    session = Agent.get_and_update(sessions, &{"session-#{&1 + 1}", &1 + 1})
+
+    conn
+    |> Plug.Conn.put_resp_header("mcp-session-id", session)
+    |> respond_to_request("init", "initialize")
+  end
+
+  defp respond_in_session(conn, "fast-404", _sessions), do: Plug.Conn.resp(conn, 404, "Not Found")
+
+  defp respond_in_session(conn, "slow-404", _sessions) do
+    Process.sleep(@slow)
+    Plug.Conn.resp(conn, 404, "Not Found")
+  end
+
+  defp respond_in_session(conn, "slow-ok", _sessions) do
+    [session] = Plug.Conn.get_req_header(conn, "mcp-session-id")
+    Process.sleep(@slow)
+
+    conn
+    |> Plug.Conn.put_resp_header("mcp-session-id", session)
+    |> respond_with_result("slow-ok", %{})
   end
 
   defp await_response_ids(count) do

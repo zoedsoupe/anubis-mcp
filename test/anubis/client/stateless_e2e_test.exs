@@ -69,7 +69,7 @@ defmodule Anubis.Client.StatelessE2ETest do
         capabilities: %{}
       )
 
-    %{client: client_name, supervisor: supervisor}
+    %{client: client_name, supervisor: supervisor, url: url}
   end
 
   @tag timeout: 15_000
@@ -102,12 +102,11 @@ defmodule Anubis.Client.StatelessE2ETest do
   test "a task supervisor crash restarts the client and its transport", %{client: client} do
     assert :ok = Anubis.Client.await_ready(client, timeout: 10_000)
     transport = Module.concat(client, "Transport")
-    tasks = Module.concat(transport, "TaskSupervisor")
     old_client = Process.whereis(client)
     old_transport = Process.whereis(transport)
 
-    tasks
-    |> Process.whereis()
+    transport
+    |> read_task_supervisor()
     |> Process.exit(:kill)
 
     new_client = await_new_pid(client, old_client)
@@ -124,17 +123,45 @@ defmodule Anubis.Client.StatelessE2ETest do
   } do
     Process.flag(:trap_exit, true)
     monitor = Process.monitor(supervisor)
-    tasks = Module.concat([client, "Transport", "TaskSupervisor"])
+    transport = Module.concat(client, "Transport")
 
-    Enum.reduce(1..4, nil, fn _n, killed -> kill_restarted(tasks, killed) end)
+    Enum.reduce(1..4, nil, fn _n, killed -> kill_restarted(transport, killed) end)
 
     assert_receive {:DOWN, ^monitor, :process, ^supervisor, :shutdown}, 5000
   end
 
-  defp kill_restarted(name, killed) do
-    pid = await_new_pid(name, killed)
-    Process.exit(pid, :kill)
+  @tag timeout: 15_000, client_name: __MODULE__.UnusedClient
+  test "starts a client and its transport named through a Registry", %{url: url} do
+    registry = __MODULE__.Registry
+    start_supervised!({Registry, keys: :unique, name: registry})
+
+    {:ok, _supervisor} =
+      Anubis.Client.start_link(
+        name: {:via, Registry, {registry, {:client, "user-1"}}},
+        transport_name: {:via, Registry, {registry, {:transport, "user-1"}}},
+        transport: {:streamable_http, base_url: url, transport_opts: [protocols: [:http1]]},
+        client_info: %{"name" => "E2EClient", "version" => "1.0.0"},
+        capabilities: %{}
+      )
+
+    client = {:via, Registry, {registry, {:client, "user-1"}}}
+    assert :ok = Anubis.Client.await_ready(client, timeout: 10_000)
+    assert {:ok, _response} = Anubis.Client.list_tools(client)
+  end
+
+  defp kill_restarted(transport, killed) do
+    pid = await_new_pid(transport, killed)
+
+    transport
+    |> read_task_supervisor()
+    |> Process.exit(:kill)
+
     pid
+  end
+
+  defp read_task_supervisor(transport) do
+    %{task_supervisor: task_supervisor} = :sys.get_state(transport)
+    task_supervisor
   end
 
   defp await_new_pid(name, old_pid) do

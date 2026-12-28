@@ -206,7 +206,7 @@ def connect(user_id, url) do
 end
 ```
 
-Atom names derive a transport name automatically. With `:via` names you must provide `transport_name:` yourself, as above. The client also starts a `Task.Supervisor` for the transport's requests, and names it after the transport: `MyApp.FilesClient.Transport.TaskSupervisor` for an atom name, or `{:via, Registry, {MyApp.MCPRegistry, {{user_id, :transport}, :task_supervisor}}}` for the `:via` name above. All client functions accept the name or the PID returned by `start_child/2`.
+Atom names derive a transport name automatically. With `:via` names you must provide `transport_name:` yourself, as above. All client functions accept the name or the PID returned by `start_child/2`.
 
 ## Client capabilities
 

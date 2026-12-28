@@ -78,8 +78,7 @@ defmodule Anubis.Client.Supervisor do
     client_name = opts[:name] || Client
     transport_name = derive_transport_name(opts[:transport_name], client_name)
 
-    task_supervisor = derive_task_supervisor_name(transport_name)
-    {layer, transport_opts} = parse_transport_config(transport, task_supervisor)
+    {layer, transport_opts} = parse_transport_config(transport)
 
     client_transport = [layer: layer, name: transport_name]
 
@@ -92,7 +91,6 @@ defmodule Anubis.Client.Supervisor do
     ]
 
     children = [
-      {Task.Supervisor, name: task_supervisor},
       %{id: Client, start: {Client, :start_link_server, [client_opts]}},
       {layer, transport_opts ++ [name: transport_name, client: client_name]}
     ]
@@ -119,13 +117,6 @@ defmodule Anubis.Client.Supervisor do
     """
   end
 
-  defp derive_task_supervisor_name(transport) when is_atom(transport), do: Module.concat(transport, "TaskSupervisor")
-  defp derive_task_supervisor_name({:global, name}), do: {:global, {name, :task_supervisor}}
-  defp derive_task_supervisor_name({:via, module, name}), do: {:via, module, {name, :task_supervisor}}
-
-  defp parse_transport_config({:stdio, opts}, _task_supervisor), do: {STDIO, opts}
-
-  defp parse_transport_config({:streamable_http, opts}, task_supervisor) do
-    {StreamableHTTP, opts ++ [task_supervisor: task_supervisor]}
-  end
+  defp parse_transport_config({:stdio, opts}), do: {STDIO, opts}
+  defp parse_transport_config({:streamable_http, opts}), do: {StreamableHTTP, opts}
 end
