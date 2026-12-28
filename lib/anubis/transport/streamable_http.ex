@@ -177,7 +177,7 @@ defmodule Anubis.Transport.StreamableHTTP do
   - `:client` - The client to send the messages to.
   - `:headers` - The headers to send with the HTTP requests.
   - `:transport_opts` - The underlying HTTP transport options.
-  - `:http_options` - The underlying HTTP client options.
+  - `:http_options` - The underlying HTTP client options. A request's `:timeout` sets both `:receive_timeout` and `:request_timeout`, so a response that keeps streaming can't outlive its request. A `:request_timeout` that you set here wins.
   - `:enable_sse` - Whether to establish a GET connection for server-initiated messages (default false).
   - `:finch_name` - The name of the `Finch` pool to use for requests (default `Anubis.Finch`). You must start this pool yourself.
   - `:task_supervisor` - The name of a `Task.Supervisor` to post requests from (optional). By default the transport starts its own. You can't give this supervisor a `:max_children` limit, because the transport crashes when the supervisor refuses a task. The transport doesn't stop that supervisor's tasks when the transport stops.
@@ -366,7 +366,10 @@ defmodule Anubis.Transport.StreamableHTTP do
     # Set receive_timeout, ensuring it takes precedence over any default in http_options
     # Only pass valid Finch.request options (receive_timeout, pool_timeout, request_timeout)
     # transport_opts are for Finch pool config at startup, not for individual requests
-    options = Keyword.put(state.http_options, :receive_timeout, timeout)
+    options =
+      state.http_options
+      |> Keyword.put(:receive_timeout, timeout)
+      |> Keyword.put_new(:request_timeout, timeout)
 
     url = URI.to_string(state.mcp_url)
 

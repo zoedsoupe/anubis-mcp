@@ -697,6 +697,37 @@ defmodule Anubis.Transport.StreamableHTTPTest do
     end
   end
 
+  describe "a response that keeps streaming" do
+    test "ends at the request's timeout, and the post is cleared" do
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+      {:ok, port} = :inet.port(listener)
+      start_supervised!({Task, fn -> serve_keepalives(listener) end})
+      {:ok, _stub_client} = StubClient.start_link()
+
+      {:ok, transport} =
+        StreamableHTTP.start_link(
+          client: StubClient,
+          base_url: "http://localhost:#{port}",
+          mcp_path: "/mcp",
+          transport_opts: @test_http_opts,
+          task_supervisor: @tasks
+        )
+
+      StubClient.subscribe()
+      message = encode_stateless_request("streaming")
+      started = System.monotonic_time(:millisecond)
+      assert :ok = StreamableHTTP.send_message(transport, message, timeout: @slow)
+
+      assert_receive {:stub_client_send_failed, "streaming", %Finch.TransportError{reason: :timeout}}, 4 * @slow
+      assert System.monotonic_time(:millisecond) - started >= @slow
+      assert :sys.get_state(transport).posts == %{}
+
+      shutdown_transport(transport)
+      StubClient.clear_messages()
+      :gen_tcp.close(listener)
+    end
+  end
+
   describe "crashed posts" do
     test "a crashed post reports its id to the client, and the transport lives on" do
       {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false])
@@ -752,6 +783,28 @@ defmodule Anubis.Transport.StreamableHTTPTest do
     |> respond_with_result("slow-ok", %{})
   end
 
+  defp serve_keepalives(listener) do
+    {:ok, socket} = :gen_tcp.accept(listener)
+    {:ok, _request} = :gen_tcp.recv(socket, 0)
+    head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"
+    :ok = :gen_tcp.send(socket, head)
+    send_keepalives(socket)
+  end
+
+  defp send_keepalives(socket) do
+    Process.sleep(50)
+
+    keepalive = ": keepalive\n\n"
+    size = Integer.to_string(byte_size(keepalive), 16)
+
+    socket
+    |> :gen_tcp.send([size, "\r\n", keepalive, "\r\n"])
+    |> continue_keepalives(socket)
+  end
+
+  defp continue_keepalives(:ok, socket), do: send_keepalives(socket)
+  defp continue_keepalives({:error, _reason}, _socket), do: :ok
+
   defp await_response_ids(count) do
     Enum.map(1..count, fn _n ->
       assert_receive {:stub_client_response, data}, 5000
@@ -777,13 +830,18 @@ defmodule Anubis.Transport.StreamableHTTPTest do
   end
 
   defp send_stateless_request(transport, id, method \\ "tools/list") do
+    message = encode_stateless_request(id, method)
+    StreamableHTTP.send_message(transport, message, timeout: 5000)
+  end
+
+  defp encode_stateless_request(id, method \\ "tools/list") do
     version = "2026-07-28"
     meta = Stateless.request_meta(version, %{}, %{"name" => "t", "version" => "1"})
     params = %{"_meta" => meta}
     request = %{"method" => method, "params" => params}
     schema = Message.request_schema(V2026_07_28)
     {:ok, message} = Message.encode_request(request, id, schema)
-    StreamableHTTP.send_message(transport, message, timeout: 5000)
+    message
   end
 
   defp send_initialize(transport) do
